@@ -2,15 +2,18 @@
 
 use {
     crate::cluster_nodes::{self, ClusterNodes, ClusterNodesCache, Error, MAX_NUM_TURBINE_HOPS},
+    agave_io_uring::{io_uring_supported, Ring, RingCtx, RingOp},
     bytes::Bytes,
-    crossbeam_channel::{Receiver, RecvError},
+    crossbeam_channel::{Receiver, RecvError, Sender, TryRecvError},
+    io_uring::{cqueue, opcode, squeue, types::Fd, IoUring},
+    libc::{iovec, msghdr, sockaddr_in, sockaddr_in6, AF_INET, AF_INET6},
     lru::LruCache,
     rand::Rng,
     rayon::{prelude::*, ThreadPool, ThreadPoolBuilder},
     solana_gossip::{cluster_info::ClusterInfo, contact_info::Protocol},
     solana_ledger::{
         leader_schedule_cache::LeaderScheduleCache,
-        shred::{self, ShredId},
+        shred::{self, Payload, ShredId},
     },
     solana_measure::measure::Measure,
     solana_perf::deduper::Deduper,
@@ -31,9 +34,14 @@ use {
     },
     static_assertions::const_assert_eq,
     std::{
-        collections::{HashMap, HashSet},
+        self,
+        collections::{hash_map::Entry, HashMap, HashSet},
+        io,
+        mem::{self, MaybeUninit},
         net::{SocketAddr, UdpSocket},
         ops::AddAssign,
+        os::fd::{AsFd as _, AsRawFd as _, BorrowedFd},
+        ptr,
         sync::{
             atomic::{AtomicU64, AtomicUsize, Ordering},
             Arc, RwLock,
@@ -188,6 +196,7 @@ fn retransmit(
     retransmit_receiver: &Receiver<Vec<shred::Payload>>,
     retransmit_sockets: &[UdpSocket],
     quic_endpoint_sender: &AsyncSender<(SocketAddr, Bytes)>,
+    udp_sender: &Option<Sender<(Vec<SocketAddr>, (usize, Payload))>>,
     stats: &mut RetransmitStats,
     cluster_nodes_cache: &ClusterNodesCache<RetransmitStage>,
     shred_deduper: &mut ShredDeduper,
@@ -265,6 +274,7 @@ fn retransmit(
                     socket_addr_space,
                     &retransmit_sockets[index % retransmit_sockets.len()],
                     quic_endpoint_sender,
+                    udp_sender,
                     stats,
                 )
             })
@@ -283,6 +293,7 @@ fn retransmit(
                         socket_addr_space,
                         &retransmit_sockets[index % retransmit_sockets.len()],
                         quic_endpoint_sender,
+                        udp_sender,
                         stats,
                     )
                 })
@@ -311,6 +322,7 @@ fn retransmit_shred(
     socket_addr_space: &SocketAddrSpace,
     socket: &UdpSocket,
     quic_endpoint_sender: &AsyncSender<(SocketAddr, Bytes)>,
+    udp_sender: &Option<Sender<(Vec<SocketAddr>, (usize, Payload))>>,
     stats: &RetransmitStats,
 ) -> Option<(
     Slot,  // Shred slot.
@@ -349,16 +361,24 @@ fn retransmit_shred(
                 .filter_map(|addr| quic_endpoint_sender.try_send((addr, shred.clone())).ok())
                 .count()
         }
-        Protocol::UDP => match multi_target_send(socket, shred, &addrs) {
-            Ok(()) => addrs.len(),
-            Err(SendPktsError::IoError(ioerr, num_failed)) => {
-                error!(
+        Protocol::UDP => {
+            if let Some(udp_sender) = udp_sender {
+                let count = addrs.len();
+                udp_sender.send((addrs, (42, shred))).unwrap();
+                count
+            } else {
+                match multi_target_send(socket, shred, &addrs) {
+                    Ok(()) => addrs.len(),
+                    Err(SendPktsError::IoError(ioerr, num_failed)) => {
+                        error!(
                     "retransmit_to multi_target_send error: {ioerr:?}, {num_failed}/{} packets failed",
                     addrs.len(),
                 );
-                addrs.len() - num_failed
+                        addrs.len() - num_failed
+                    }
+                }
             }
-        },
+        }
     };
     retransmit_time.stop();
     stats
@@ -374,6 +394,7 @@ fn retransmit_shred(
 /// Service to retransmit messages received from other peers in turbine.
 pub struct RetransmitStage {
     retransmit_thread_handle: JoinHandle<()>,
+    retransmit_io_thread_handle: Option<JoinHandle<()>>,
 }
 
 impl RetransmitStage {
@@ -418,37 +439,108 @@ impl RetransmitStage {
                 .unwrap()
         };
 
+        let (udp_sender, udp_receiver) = if io_uring_supported() {
+            let (a, b) = crossbeam_channel::unbounded();
+            (Some(a), Some(b))
+        } else {
+            (None, None)
+        };
+
         let retransmit_thread_handle = Builder::new()
             .name("solRetransmittr".to_string())
-            .spawn(move || {
-                while retransmit(
-                    &thread_pool,
-                    &bank_forks,
-                    &leader_schedule_cache,
-                    &cluster_info,
-                    &retransmit_receiver,
-                    &retransmit_sockets,
-                    &quic_endpoint_sender,
-                    &mut stats,
-                    &cluster_nodes_cache,
-                    &mut shred_deduper,
-                    &max_slots,
-                    rpc_subscriptions.as_deref(),
-                    slot_status_notifier.as_ref(),
-                )
-                .is_ok()
-                {}
+            .spawn({
+                let retransmit_sockets = retransmit_sockets.clone();
+                move || {
+                    while retransmit(
+                        &thread_pool,
+                        &bank_forks,
+                        &leader_schedule_cache,
+                        &cluster_info,
+                        &retransmit_receiver,
+                        &retransmit_sockets,
+                        &quic_endpoint_sender,
+                        &udp_sender,
+                        &mut stats,
+                        &cluster_nodes_cache,
+                        &mut shred_deduper,
+                        &max_slots,
+                        rpc_subscriptions.as_deref(),
+                        slot_status_notifier.as_ref(),
+                    )
+                    .is_ok()
+                    {}
+                }
             })
             .unwrap();
 
+        let retransmit_io_thread_handle = if let Some(udp_receiver) = udp_receiver {
+            Some(
+                Builder::new()
+                    .name("solRetransmitIO".to_string())
+                    .spawn(move || {
+                        let ring = IoUring::builder().setup_sqpoll(10).build(1024).unwrap();
+                        ring.submitter()
+                            .register_iowq_max_workers(&mut [6, 6])
+                            .unwrap();
+                        let ring = Ring::<RingState, Op>::new(ring, RingState::new());
+                        rtx_loop(ring, udp_receiver, &retransmit_sockets)
+                    })
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+
         Self {
             retransmit_thread_handle,
+            retransmit_io_thread_handle,
         }
     }
 
     pub fn join(self) -> thread::Result<()> {
+        if let Some(handle) = self.retransmit_io_thread_handle {
+            handle.join()?;
+        }
         self.retransmit_thread_handle.join()
     }
+}
+
+fn rtx_loop<'a>(
+    mut ring: Ring<RingState, Op<'a>>,
+    receiver: Receiver<(Vec<SocketAddr>, (usize, Payload))>,
+    sockets: &'a Arc<Vec<UdpSocket>>,
+) {
+    loop {
+        match receiver.try_recv() {
+            Ok((addrs, (buf_index, payload))) => {
+                for (addr, socket) in addrs.into_iter().zip(sockets.iter().cycle()) {
+                    unsafe {
+                        ring.push(Op::SendMsg(SendMsgOp::new(
+                            socket,
+                            addr,
+                            buf_index,
+                            payload.clone(),
+                        )))
+                        .unwrap()
+                    }
+                }
+                let e = ring.process_completions();
+                if let Err(e) = e {
+                    eprintln!("ERROR: {e}");
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                ring.submit().unwrap();
+                let e = ring.process_completions();
+                if let Err(e) = e {
+                    eprintln!("ERROR: {e}");
+                }
+                thread::sleep(Duration::from_nanos(500));
+            }
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    ring.drain().unwrap();
 }
 
 impl AddAssign for RetransmitSlotStats {
@@ -604,12 +696,147 @@ impl RetransmitSlotStats {
     }
 }
 
+struct RingState {}
+
+impl RingState {
+    fn new() -> Self {
+        Self {}
+    }
+}
+
+enum Op<'a> {
+    SendMsg(SendMsgOp<'a>),
+}
+
+unsafe impl<'a> Send for Op<'a> {}
+unsafe impl<'a> Send for SendMsgOp<'a> {}
+
+impl RingOp<RingState> for Op<'_> {
+    fn entry(&mut self) -> io_uring::squeue::Entry {
+        match self {
+            Op::SendMsg(op) => op.entry(),
+        }
+    }
+
+    fn complete(
+        &mut self,
+        entry: &cqueue::Entry,
+        res: io::Result<i32>,
+        state: &mut RingCtx<RingState, Self>,
+    ) -> io::Result<()> {
+        match self {
+            Op::SendMsg(op) => op.complete(entry, res, state),
+        }
+    }
+}
+
+#[repr(C)]
+union SockAddr {
+    v4: sockaddr_in,
+    v6: sockaddr_in6,
+}
+
+struct SendMsgOp<'a> {
+    socket: BorrowedFd<'a>,
+    addr: SockAddr,
+    addr_len: u32,
+    iov: iovec,
+    msg: msghdr,
+    buf_index: usize,
+    payload: Payload,
+}
+
+impl<'a> SendMsgOp<'a> {
+    fn new(socket: &'a UdpSocket, addr: SocketAddr, buf_index: usize, payload: Payload) -> Self {
+        let (addr, addr_len) = socketaddr_to_sockaddr(addr);
+        Self {
+            socket: socket.as_fd(),
+            addr,
+            addr_len,
+            iov: unsafe { MaybeUninit::zeroed().assume_init() },
+            msg: unsafe { MaybeUninit::zeroed().assume_init() },
+            buf_index,
+            payload,
+        }
+    }
+
+    fn entry(&mut self) -> squeue::Entry {
+        self.iov = iovec {
+            iov_base: self.payload.as_ptr() as *mut _,
+            iov_len: self.payload.len(),
+        };
+        self.msg = msghdr {
+            msg_name: &mut self.addr as *mut _ as *mut _,
+            msg_namelen: self.addr_len,
+            msg_iov: &mut self.iov as *mut _ as *mut _,
+            msg_iovlen: 1,
+            msg_control: ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+        };
+        opcode::SendMsg::new(Fd(self.socket.as_raw_fd()), &self.msg as *const _)
+            .build()
+            .flags(squeue::Flags::ASYNC)
+    }
+
+    fn complete(
+        &mut self,
+        entry: &cqueue::Entry,
+        res: io::Result<i32>,
+        state: &mut RingCtx<RingState, Op>,
+    ) -> io::Result<()> {
+        if res.is_err() {
+            eprintln!("LMAO {res:?}");
+        }
+        res.map(|_| ())
+    }
+}
+
+fn socketaddr_to_sockaddr(addr: SocketAddr) -> (SockAddr, u32) {
+    match addr {
+        SocketAddr::V4(addr) => {
+            let len = mem::size_of::<sockaddr_in>() as u32;
+            (
+                SockAddr {
+                    v4: sockaddr_in {
+                        sin_family: AF_INET as u16,
+                        sin_port: addr.port().to_be(),
+                        sin_addr: libc::in_addr {
+                            s_addr: u32::from_ne_bytes(addr.ip().octets()),
+                        },
+                        sin_zero: [0; 8],
+                    },
+                },
+                len,
+            )
+        }
+        SocketAddr::V6(addr) => {
+            let len = mem::size_of::<sockaddr_in6>() as u32;
+            (
+                SockAddr {
+                    v6: sockaddr_in6 {
+                        sin6_family: AF_INET6 as u16,
+                        sin6_port: addr.port().to_be(),
+                        sin6_flowinfo: addr.flowinfo(),
+                        sin6_addr: libc::in6_addr {
+                            s6_addr: addr.ip().octets(),
+                        },
+                        sin6_scope_id: addr.scope_id(),
+                    },
+                },
+                len,
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {
         super::*,
         rand::SeedableRng,
         rand_chacha::ChaChaRng,
+        rayon::vec,
         solana_ledger::shred::{Shred, ShredFlags},
         solana_sdk::signature::Keypair,
     };
@@ -696,4 +923,102 @@ mod tests {
         assert!(shred_deduper.dedup(shred.id(), shred.payload(), MAX_DUPLICATE_COUNT));
         assert!(shred_deduper.dedup(shred.id(), shred.payload(), MAX_DUPLICATE_COUNT));
     }
+
+    #[test]
+    fn test_ring_loop_empty_receiver() {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let sockets = Arc::new(vec![UdpSocket::bind("127.0.0.1:0").unwrap()]);
+        let ring = IoUring::builder().setup_sqpoll(10).build(64).unwrap();
+        ring.submitter()
+            .register_iowq_max_workers(&mut [4, 4])
+            .unwrap();
+        let mut ring = Ring::new(ring, RingState::new());
+        let handle = thread::spawn(move || rtx_loop(ring, receiver, &sockets));
+        thread::sleep(Duration::from_millis(100));
+        drop(sender);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_ring_loop_with_data() {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let send_sockets = Arc::new(vec![
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+        ]);
+        let recv_sockets = vec![
+            UdpSocket::bind("127.0.0.1:1234").unwrap(),
+            UdpSocket::bind("127.0.0.1:1235").unwrap(),
+            UdpSocket::bind("127.0.0.1:1236").unwrap(),
+        ];
+        let addrs: Vec<_> = recv_sockets
+            .iter()
+            .map(|s| s.local_addr().unwrap())
+            .collect();
+        let payload = Payload::Shared(Arc::new(vec![1, 2, 3, 4]));
+        sender.send((addrs.clone(), (42, payload.clone()))).unwrap();
+        let ring = IoUring::builder().setup_sqpoll(10).build(1024).unwrap();
+        ring.submitter()
+            .register_iowq_max_workers(&mut [4, 4])
+            .unwrap();
+        let mut ring = Ring::new(ring, RingState::new());
+        let handle = thread::spawn(move || rtx_loop(ring, receiver, &send_sockets));
+
+        for socket in recv_sockets {
+            let mut buf = [0; 4];
+            let (len, _) = socket.recv_from(&mut buf).unwrap();
+            assert_eq!(len, payload.len());
+            assert_eq!(&buf, &payload[..]);
+        }
+
+        drop(sender);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_ring_send_a_lot() {
+        let (sender, receiver) = crossbeam_channel::bounded(10_000);
+        let send_sockets = Arc::new(vec![
+            UdpSocket::bind("147.28.156.23:0").unwrap(),
+            UdpSocket::bind("147.28.156.23:0").unwrap(),
+            UdpSocket::bind("147.28.156.23:0").unwrap(),
+            UdpSocket::bind("147.28.156.23:0").unwrap(),
+            UdpSocket::bind("147.28.156.23:0").unwrap(),
+            UdpSocket::bind("147.28.156.23:0").unwrap(),
+            UdpSocket::bind("147.28.156.23:0").unwrap(),
+            UdpSocket::bind("147.28.156.23:0").unwrap(),
+        ]);
+        let s = UdpSocket::bind("147.28.156.23:1235").unwrap();
+        let recv_addrs = vec![
+            // "139.178.74.99:1234".parse().unwrap(),
+            // "147.75.198.197:1234".parse().unwrap(),
+            // "145.40.107.1:1234".parse().unwrap(),
+            // "86.109.8.223:1234".parse().unwrap(),
+            // "147.28.173.89:1234".parse().unwrap(),
+            // "192.168.1.1:1234".parse().unwrap(),
+            "86.109.14.143:8001".parse().unwrap(),
+        ];
+
+        let handle = thread::spawn(move || {
+            let ring = IoUring::builder().setup_sqpoll(10).build(1024).unwrap();
+            ring.submitter()
+                .register_iowq_max_workers(&mut [6, 6])
+                .unwrap();
+            let mut ring = Ring::new(ring, RingState::new());
+            rtx_loop(ring, receiver, &send_sockets)
+        });
+
+        let data = Arc::new(vec![42; 1400]);
+        loop {
+            sender.send((recv_addrs.clone(), (42, Payload::Shared(Arc::clone(&data)))));
+        }
+
+        drop(sender);
+        handle.join().unwrap();
+    }
 }
+
+// use jemallocator::Jemalloc;
+
+// #[global_allocator]
+// static GLOBAL: Jemalloc = Jemalloc;

@@ -96,6 +96,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "agave-io-uring"
+version = "2.2.0"
+dependencies = [
+ "io-uring",
+ "libc",
+ "log",
+ "slab",
+]
+
+[[package]]
 name = "agave-thread-manager"
 version = "2.2.0"
 dependencies = [
@@ -2687,6 +2697,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61124eeebbd69b8190558df225adf7e4caafce0d743919e5d6b19652314ec5ec"
 dependencies = [
  "cfg-if 1.0.0",
+]
+
+[[package]]
+name = "io-uring"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab01638bb6a279897b7691f87f3f3c232451711fd419a69ced980ce61074fa46"
+dependencies = [
+ "bitflags 2.8.0",
+ "cfg-if 1.0.0",
+ "libc",
 ]
 
 [[package]]
@@ -8828,12 +8849,15 @@ dependencies = [
 name = "solana-turbine"
 version = "2.2.0"
 dependencies = [
+ "agave-io-uring",
  "bincode",
  "bytes",
  "crossbeam-channel",
  "futures 0.3.31",
+ "io-uring",
  "itertools 0.12.1",
  "lazy-lru",
+ "libc",
  "log",
  "lru",
  "quinn",
@@ -8861,6 +8885,7 @@ dependencies = [
  "solana-tls-utils",
  "static_assertions",
  "thiserror 2.0.11",
+ "tikv-jemallocator",
  "tokio",
 ]
 
