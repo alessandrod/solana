@@ -5,14 +5,13 @@ split-debuginfo = "packed"
 lto = false                # Preserve the 'thin local LTO' for this build.
 
 [profile.release]
-split-debuginfo = "unpacked"
 lto = "thin"
+debug = 2
 
 [profile.release-with-lto]
 inherits = "release"
 split-debuginfo = "unpacked"
-lto = "thin"
-codegen-units = 1
+
 
 [workspace]
 members = [
