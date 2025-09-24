@@ -1615,7 +1615,7 @@ fn streaming_unarchive_snapshot(
         .unwrap()
 }
 
-fn decompressed_tar_reader(
+pub fn decompressed_tar_reader(
     archive_format: ArchiveFormat,
     archive_path: impl AsRef<Path>,
     buf_size: u64,

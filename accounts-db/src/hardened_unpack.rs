@@ -387,7 +387,7 @@ pub fn streaming_unpack_snapshot<A: Read>(
     )
 }
 
-fn unpack_snapshot_with_processors<A, F, G>(
+pub fn unpack_snapshot_with_processors<A, F, G>(
     archive: Archive<A>,
     memlock_budget_size: usize,
     ledger_dir: &Path,
