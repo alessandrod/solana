@@ -1,12 +1,7 @@
-#[cfg(feature = "shuttle-test")]
-use shuttle::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
 use {
     crate::read_optimized_dashmap::ReadOptimizedDashMap,
     ahash::random_state::RandomState as AHashRandomState,
-    dashmap::{mapref::entry::Entry, DashMap, DashSet},
+    dashmap::DashSet,
     serde::{
         de::{SeqAccess, Visitor},
         ser::SerializeSeq as _,
@@ -18,8 +13,17 @@ use {
     solana_hash::Hash,
     std::{fmt, mem::MaybeUninit, ptr},
 };
+#[cfg(feature = "shuttle-test")]
+use {
+    crate::shuttle_map::{Entry, ShuttleMap as DashMap},
+    shuttle::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 #[cfg(not(feature = "shuttle-test"))]
 use {
+    dashmap::{mapref::entry::Entry, DashMap},
     rand::{rng, Rng},
     std::sync::{
         atomic::{AtomicU64, Ordering},

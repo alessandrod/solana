@@ -1,15 +1,22 @@
+use std::{hash::BuildHasher, ops::Deref};
 #[cfg(feature = "shuttle-test")]
-use shuttle::sync::Arc;
+use {
+    crate::shuttle_map::{Entry, ReadGuard, ShuttleMap as DashMap},
+    shuttle::sync::Arc,
+};
 #[cfg(not(feature = "shuttle-test"))]
-use std::sync::Arc;
 use {
     dashmap::{
         mapref::{entry::Entry, multiple::RefMulti},
         DashMap,
     },
-    std::{hash::BuildHasher, ops::Deref},
+    std::sync::Arc,
 };
 
+#[cfg(feature = "shuttle-test")]
+type DashmapIteratorItem<'a, K, V, S> = ReadGuard<'a, K, ROValue<V>, S>;
+
+#[cfg(not(feature = "shuttle-test"))]
 type DashmapIteratorItem<'a, K, V, S> = RefMulti<'a, K, ROValue<V>, S>;
 
 // Wrapper around dashmap that stores `Arc`s of values to minimize shard contention.
