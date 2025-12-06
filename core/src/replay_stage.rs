@@ -839,6 +839,7 @@ impl ReplayStage {
                         &mut progress,
                     );
                 }
+                flush_svm_transactions();
 
                 let forks_root = bank_forks.read().unwrap().root();
                 if !migration_status.is_alpenglow_enabled() {
