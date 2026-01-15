@@ -335,7 +335,7 @@ fn create_memory_mapping<'a, 'b, C: ContextObject>(
     transaction_context: &TransactionContext,
     stricter_abi_and_runtime_constraints: bool,
     account_data_direct_mapping: bool,
-) -> Result<MemoryMapping<'a>, Box<dyn std::error::Error>> {
+) -> Result<MemoryMapping, Box<dyn std::error::Error>> {
     let config = executable.get_config();
     let sbpf_version = executable.get_sbpf_version();
     let regions: Vec<MemoryRegion> = vec![
@@ -343,7 +343,7 @@ fn create_memory_mapping<'a, 'b, C: ContextObject>(
         MemoryRegion::new_writable_gapped(
             stack,
             ebpf::MM_STACK_START,
-            if !sbpf_version.dynamic_stack_frames() && config.enable_stack_frame_gaps {
+            if config.enable_stack_frame_gaps {
                 config.stack_frame_size as u64
             } else {
                 0

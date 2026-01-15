@@ -320,6 +320,7 @@ pub fn create_program_runtime_environment_v1<'a, 'ix_data>(
     debug_assert!(min_sbpf_version <= max_sbpf_version);
 
     let config = Config {
+        allow_memory_region_zero: false,
         max_call_depth: compute_budget.max_call_depth,
         stack_frame_size: compute_budget.stack_frame_size,
         enable_address_translation: true,
@@ -525,6 +526,7 @@ pub fn create_program_runtime_environment_v2<'a, 'ix_data>(
     debugging_features: bool,
 ) -> BuiltinProgram<InvokeContext<'a, 'ix_data>> {
     let config = Config {
+        allow_memory_region_zero: false,
         max_call_depth: compute_budget.max_call_depth,
         stack_frame_size: compute_budget.stack_frame_size,
         enable_address_translation: true, // To be deactivated once we have BTF inference and verification
