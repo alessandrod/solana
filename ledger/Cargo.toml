@@ -141,6 +141,7 @@ features = ["lz4"]
 agave-logger = { workspace = true }
 bs58 = { workspace = true }
 criterion = { workspace = true }
+jemallocator = { workspace = true }
 proptest = { workspace = true }
 solana-account-decoder = { workspace = true }
 # See order-crates-for-publishing.py for using this unusual `path = "."`
@@ -151,6 +152,9 @@ solana-program-option = { workspace = true }
 solana-program-pack = { workspace = true }
 solana-runtime = { workspace = true, features = ["dev-context-only-utils"] }
 solana-signature = { workspace = true, features = ["rand"] }
+solana-unified-scheduler-pool = { workspace = true, features = [
+    "dev-context-only-utils",
+] }
 solana-vote = { workspace = true, features = ["dev-context-only-utils"] }
 spl-generic-token = { workspace = true }
 spl-pod = { workspace = true }
@@ -158,6 +162,9 @@ test-case = { workspace = true }
 
 [[bench]]
 name = "blockstore"
+
+[[bench]]
+name = "confirm_slot_entries"
 
 [[bench]]
 name = "make_shreds_from_entries"
