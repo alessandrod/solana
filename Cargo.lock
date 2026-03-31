@@ -7852,6 +7852,7 @@ dependencies = [
  "agave-fs",
  "agave-logger",
  "agave-math-utils",
+ "agave-perf-trace",
  "agave-reserved-account-keys",
  "agave-scheduler-bindings",
  "agave-scheduler-handshake",
@@ -9304,6 +9305,7 @@ name = "solana-perf"
 version = "4.4.0-alpha.5"
 dependencies = [
  "agave-logger",
+ "agave-perf-trace",
  "agave-random",
  "agave-transaction-view",
  "ahash 0.8.12",
@@ -10719,6 +10721,7 @@ name = "solana-streamer"
 version = "4.4.0-alpha.5"
 dependencies = [
  "agave-logger",
+ "agave-perf-trace",
  "agave-xdp",
  "anyhow",
  "assert_matches",
