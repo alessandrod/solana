@@ -9554,6 +9554,7 @@ version = "4.2.0-beta.2"
 dependencies = [
  "agave-cpu-utils",
  "agave-logger",
+ "agave-perf-trace",
  "agave-votor-messages",
  "arc-swap",
  "assert_matches",
