@@ -1,3 +1,7 @@
+use agave_perf_trace::{TransactionState as TraceTransactionState, TxProducer, timestamp};
+#[cfg(feature = "dev-context-only-utils")]
+use qualifier_attr::qualifiers;
+use solana_perf::get_signature_from_packet;
 use {
     super::{
         transaction_priority_id::TransactionPriorityId,
@@ -7,8 +11,11 @@ use {
             TransactionViewStateContainer,
         },
     },
-    crate::banking_stage::{
-        consumer::Consumer, decision_maker::BufferedPacketsDecision, scheduler_messages::MaxAge,
+    crate::{
+        banking_stage::{
+            consumer::Consumer, decision_maker::BufferedPacketsDecision, scheduler_messages::MaxAge,
+        },
+        trace::trace_transaction_state,
     },
     agave_banking_stage_ingress_types::{BankingPacketBatch, BankingPacketReceiver},
     agave_transaction_view::{
@@ -99,6 +106,7 @@ pub(crate) trait ReceiveAndBuffer {
 pub(crate) struct TransactionViewReceiveAndBuffer {
     pub receiver: BankingPacketReceiver,
     pub sharable_banks: SharableBanks,
+    pub tx_trace: Option<TxProducer>,
 }
 
 impl ReceiveAndBuffer for TransactionViewReceiveAndBuffer {
@@ -332,6 +340,17 @@ impl TransactionViewReceiveAndBuffer {
                     continue;
                 }
 
+                if let Ok(sig) = get_signature_from_packet(&packet) {
+                    trace_transaction_state(
+                        self.tx_trace.as_ref(),
+                        packet.flow_id(),
+                        *sig,
+                        timestamp(),
+                        TraceTransactionState::Buffered,
+                    );
+                }
+
+                let flow_id = packet.flow_id();
                 // Reserve free-space to copy packet into, run sanitization checks, and insert.
                 if let Some(transaction_id) =
                     container.try_insert_map_only_with_data(packet_data, |bytes| {
@@ -341,6 +360,7 @@ impl TransactionViewReceiveAndBuffer {
                             working_bank,
                             transaction_account_lock_limit,
                             enable_instruction_accounts_limit,
+                            flow_id,
                         ) {
                             Ok(state) => Ok(state),
                             Err(
@@ -401,6 +421,7 @@ impl TransactionViewReceiveAndBuffer {
         working_bank: &Bank,
         transaction_account_lock_limit: usize,
         enable_instruction_accounts_limit: bool,
+        flow_id: u64,
     ) -> Result<TransactionViewState, PacketHandlingError> {
         let (view, deactivation_slot) = translate_to_runtime_view(
             bytes,
@@ -419,7 +440,9 @@ impl TransactionViewReceiveAndBuffer {
         let (priority, cost) =
             calculate_priority_and_cost(&view, &transaction_configuration, working_bank);
 
-        Ok(TransactionState::new(view, max_age, priority, cost))
+        Ok(TransactionState::new(
+            view, max_age, priority, cost, flow_id,
+        ))
     }
 }
 
@@ -604,6 +627,7 @@ mod tests {
         let receive_and_buffer = TransactionViewReceiveAndBuffer {
             receiver,
             sharable_banks: bank_forks.read().unwrap().sharable_banks(),
+            tx_trace: None,
         };
         let container = TransactionViewStateContainer::with_capacity(TEST_CONTAINER_CAPACITY);
         (receive_and_buffer, container)
