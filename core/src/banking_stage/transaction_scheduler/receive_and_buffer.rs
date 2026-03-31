@@ -11,9 +11,11 @@ use {
             consumer::Consumer, decision_maker::BufferedPacketsDecision, packet_bytes,
             scheduler_messages::MaxAge,
         },
+        trace::trace_transaction_state,
         transaction_priority::calculate_priority_and_cost,
     },
     agave_banking_stage_ingress_types::{BankingPacketBatch, BankingPacketReceiver},
+    agave_perf_trace::{TransactionState as TraceTransactionState, TxProducer, timestamp},
     agave_transaction_view::{
         resolved_transaction_view::ResolvedTransactionView, sanitize::SanitizeConfig,
         transaction_data::TransactionData, transaction_version::TransactionVersion,
@@ -25,7 +27,7 @@ use {
     solana_address_lookup_table_interface::state::estimate_last_valid_slot,
     solana_clock::{Epoch, Slot},
     solana_message::v0::LoadedAddresses,
-    solana_perf::packet::bytes::Bytes,
+    solana_perf::{get_signature_from_packet, packet::bytes::Bytes},
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::Bank,
@@ -139,6 +141,7 @@ pub(crate) struct TransactionViewReceiveAndBuffer {
     pub receiver: BankingPacketReceiver,
     pub sharable_banks: SharableBanks,
     pub filter_keys: Arc<HashSet<Pubkey>>,
+    pub tx_trace: Option<TxProducer>,
 }
 
 impl ReceiveAndBuffer for TransactionViewReceiveAndBuffer {
@@ -270,6 +273,17 @@ impl TransactionViewReceiveAndBuffer {
                 continue;
             }
 
+            if let Ok(sig) = get_signature_from_packet(&packet) {
+                trace_transaction_state(
+                    self.tx_trace.as_ref(),
+                    packet.flow_id(),
+                    *sig,
+                    timestamp(),
+                    TraceTransactionState::Buffered,
+                );
+            }
+
+            let flow_id = packet.flow_id();
             let bytes = packet_bytes(packet, packet_data);
             let state = match Self::try_handle_packet(
                 bytes,
@@ -278,6 +292,7 @@ impl TransactionViewReceiveAndBuffer {
                 transaction_account_lock_limit,
                 &sanitize_config,
                 &self.filter_keys,
+                flow_id,
             ) {
                 // Successful parse, ALTs resolved, and no obvious static issues.
                 Ok(state) => state,
@@ -389,6 +404,7 @@ impl TransactionViewReceiveAndBuffer {
         transaction_account_lock_limit: usize,
         sanitize_config: &SanitizeConfig,
         filter_keys: &HashSet<Pubkey>,
+        flow_id: u64,
     ) -> Result<TransactionViewState, PacketHandlingError> {
         let (view, deactivation_slot) = translate_to_runtime_view(
             bytes,
@@ -416,7 +432,9 @@ impl TransactionViewReceiveAndBuffer {
         let (priority, cost) =
             calculate_priority_and_cost(working_bank, &view, &transaction_configuration);
 
-        Ok(TransactionState::new(view, max_age, priority, cost))
+        Ok(TransactionState::new(
+            view, max_age, priority, cost, flow_id,
+        ))
     }
 }
 
@@ -593,6 +611,7 @@ mod tests {
             receiver,
             sharable_banks: bank_forks.read().unwrap().sharable_banks(),
             filter_keys,
+            tx_trace: None,
         };
         let container = TransactionViewStateContainer::with_capacity(TEST_CONTAINER_CAPACITY);
         (receive_and_buffer, container)
