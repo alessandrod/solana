@@ -7488,6 +7488,7 @@ name = "solana-poh"
 version = "4.4.0-alpha.5"
 dependencies = [
  "agave-cpu-utils",
+ "agave-perf-trace",
  "agave-votor-messages",
  "arc-swap",
  "crossbeam-channel",
