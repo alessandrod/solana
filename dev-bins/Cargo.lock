@@ -8066,6 +8066,7 @@ dependencies = [
 name = "solana-poh"
 version = "4.1.0-alpha.0"
 dependencies = [
+ "agave-perf-trace",
  "agave-votor-messages",
  "arc-swap",
  "core_affinity",
