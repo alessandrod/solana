@@ -3,11 +3,8 @@
 use solana_frozen_abi_macro::{StableAbi, StableAbiSample};
 #[cfg(feature = "dev-context-only-utils")]
 use wincode::{ReadError, ReadResult, SchemaRead, config::DefaultConfig};
-pub use {
-    bytes,
-    solana_packet::{self, Meta, PACKET_DATA_SIZE, Packet, PacketFlags},
-};
 use {
+    bincode::config::Options,
     bytes::Bytes,
     rayon::prelude::{IntoParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator},
     serde::{Deserialize, Serialize},
@@ -21,6 +18,10 @@ use {
         SchemaWrite, WriteResult,
         config::{Config, Configuration},
     },
+};
+pub use {
+    bytes,
+    solana_packet::{self, Meta, PACKET_DATA_SIZE, Packet, PacketFlags},
 };
 
 pub const NUM_PACKETS: usize = 1024 * 8;
@@ -120,11 +121,16 @@ pub struct BytesPacket {
     )]
     buffer: Bytes,
     meta: Meta,
+    flow_id: u64,
 }
 
 impl BytesPacket {
     pub fn new(buffer: Bytes, meta: Meta) -> Self {
-        Self { buffer, meta }
+        Self {
+            buffer,
+            meta,
+            flow_id: 0,
+        }
     }
 
     #[cfg(feature = "dev-context-only-utils")]
@@ -132,6 +138,7 @@ impl BytesPacket {
         Self {
             buffer: Bytes::new(),
             meta: Meta::default(),
+            flow_id: 0,
         }
     }
 
@@ -144,7 +151,11 @@ impl BytesPacket {
             meta.set_socket_addr(dest);
         }
 
-        Self { buffer, meta }
+        Self {
+            buffer,
+            meta,
+            flow_id: 0,
+        }
     }
 
     #[cfg(feature = "dev-context-only-utils")]
@@ -155,7 +166,11 @@ impl BytesPacket {
         let buffer = Bytes::from(wincode::serialize(&data)?);
         let mut meta = Meta::default();
         meta.size = buffer.len();
-        Ok(Self { buffer, meta })
+        Ok(Self {
+            buffer,
+            meta,
+            flow_id: 0,
+        })
     }
 
     #[inline]
@@ -180,6 +195,28 @@ impl BytesPacket {
         &mut self.meta
     }
 
+    #[inline]
+    pub fn flow_id(&self) -> u64 {
+        self.flow_id
+    }
+
+    #[inline]
+    pub fn set_flow_id(&mut self, flow_id: u64) {
+        self.flow_id = flow_id;
+    }
+
+    pub fn deserialize_slice<T, I>(&self, index: I) -> bincode::Result<T>
+    where
+        T: serde::de::DeserializeOwned,
+        I: SliceIndex<[u8], Output = [u8]>,
+    {
+        let bytes = self.data(index).ok_or(bincode::ErrorKind::SizeLimit)?;
+        bincode::options()
+            .with_limit(self.meta().size as u64)
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(bytes)
+    }
     #[cfg(feature = "dev-context-only-utils")]
     pub fn copy_from_slice(&mut self, slice: &[u8]) {
         self.buffer = Bytes::from(slice.to_vec());
