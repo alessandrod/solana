@@ -19,6 +19,7 @@ use {
         validator::BlockProductionMethod,
     },
     agave_banking_stage_ingress_types::{BankingPacketReceiver, SchedulerPriorityFloor},
+    agave_perf_trace::EventsProducer,
     crossbeam_channel::{Receiver, Sender, bounded},
     futures::{StreamExt, stream::FuturesUnordered},
     histogram::Histogram,
@@ -568,6 +569,13 @@ impl BankingStage {
             Builder::new()
                 .name("solBnkTxSched".to_string())
                 .spawn(move || {
+                    let scheduler_events_trace = match EventsProducer::join() {
+                        Ok(producer) => producer,
+                        Err(err) => {
+                            warn!("failed to initialize scheduler event trace producer: {err}");
+                            None
+                        }
+                    };
                     let mut scheduler_controller = SchedulerController::new(
                         exit,
                         scheduler_config,
@@ -577,6 +585,7 @@ impl BankingStage {
                         scheduler,
                         worker_metrics,
                         priority_floor,
+                        scheduler_events_trace,
                     );
 
                     match scheduler_controller.run() {
