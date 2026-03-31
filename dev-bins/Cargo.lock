@@ -409,7 +409,7 @@ dependencies = [
  "libc",
  "nix",
  "rts-alloc",
- "shaq",
+ "shaq 4.4.0",
  "thiserror 2.0.21",
 ]
 
@@ -5563,6 +5563,16 @@ dependencies = [
 
 [[package]]
 name = "shaq"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c34483a45b522d9b15cc1031536718acb3f2d94f7bc09d7156a3e8d173dfdffe"
+dependencies = [
+ "libc",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "shaq"
 version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2696ba36f1bbe6f719fbccf44344859cfbfba8ac4a198ac1de11491b417683a"
@@ -6427,7 +6437,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_bytes",
- "shaq 4.1.0",
+ "shaq 4.4.0",
  "signal-hook",
  "slab",
  "smallvec",
@@ -7942,6 +7952,7 @@ dependencies = [
  "agave-bls-cert-verify",
  "agave-feature-set",
  "agave-fs",
+ "agave-perf-trace",
  "agave-precompiles",
  "agave-reserved-account-keys",
  "agave-snapshots",
@@ -8516,6 +8527,7 @@ name = "solana-svm"
 version = "4.5.0-alpha.0"
 dependencies = [
  "agave-feature-set",
+ "agave-perf-trace",
  "agave-precompiles",
  "ahash 0.8.12",
  "log",
