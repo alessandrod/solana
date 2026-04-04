@@ -30,8 +30,9 @@ use {
 
 pub use slowlana_trace::agave::{
     AgaveTracePaths, Event, PohSlotEvent, PohSlotTag, RepairStatsEvent, ReplaySlotCompleteEvent,
-    RetransmitStatsEvent, SchedulingDetailsEvent, SvmEvent, TransactionEvent, TransactionState,
-    TurbineSlotCompleteEvent,
+    RetransmitStatsEvent, SchedulingDetailsEvent, ShredFrontierEvent, ShredGapEvent, ShredKind,
+    ShredRecvRangeEvent, ShredRecvTimestampEvent, ShredSource, ShredTurbineLayerEvent, SvmEvent,
+    TransactionEvent, TransactionState, TurbineSlotCompleteEvent,
 };
 
 pub const ENABLE_ENV: &str = "SLOWLANA_AGAVE_TRACE";
