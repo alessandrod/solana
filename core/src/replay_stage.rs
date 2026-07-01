@@ -32,6 +32,7 @@ use {
         voting_service::VoteOp,
         window_service::DuplicateSlotReceiver,
     },
+    agave_memory::jemalloc::JemallocArenaSet,
     agave_votor::{
         event::{
             CompletedBlock, LatestSwitchRequest, LeaderWindowInfo, VotorEvent, VotorEventSender,
@@ -427,6 +428,7 @@ pub struct ReplayStageConfig {
     pub banking_tracer: Arc<BankingTracer>,
     pub snapshot_controller: Option<Arc<SnapshotController>>,
     pub replay_highest_frozen: Arc<ReplayHighestFrozen>,
+    pub arenas: Option<Arc<JemallocArenaSet>>,
 }
 
 pub struct ReplaySenders {
@@ -748,6 +750,7 @@ impl ReplayStage {
             banking_tracer,
             snapshot_controller,
             replay_highest_frozen,
+            arenas,
         } = config;
 
         let ReplaySenders {
@@ -801,6 +804,20 @@ impl ReplayStage {
 
         let run_replay = move || {
             let _exit = Finalizer::new(exit.clone());
+            let _arena_guard = match arenas.as_ref().and_then(|arenas| arenas.get(0)) {
+                Some(arena) => match arena.bind() {
+                    Ok(guard) => Some(guard.disable_tcache_on_drop()),
+                    Err(error) => {
+                        error!(
+                            "failed to bind replay stage thread to jemalloc arena {}; error: \
+                             {error}",
+                            arena.id()
+                        );
+                        return;
+                    }
+                },
+                None => None,
+            };
 
             if my_pubkey != tower.node_pubkey {
                 // set-identity was called during the startup procedure, ensure the tower is consistent

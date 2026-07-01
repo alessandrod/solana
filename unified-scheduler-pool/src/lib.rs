@@ -14,6 +14,7 @@
 //! regarding to pooling and the actual use.
 
 use {
+    agave_memory::jemalloc::{Arena, Jemalloc, JemallocArenaSet},
     assert_matches::assert_matches,
     crossbeam_channel::{
         self, Receiver, RecvError, RecvTimeoutError, SendError, Sender, never, select_biased,
@@ -26,6 +27,7 @@ use {
     solana_ledger::blockstore_processor::{
         TransactionBatchWithIndexes, TransactionStatusSender, execute_batch,
     },
+    solana_metrics::datapoint_info,
     solana_pubkey::Pubkey,
     solana_runtime::{
         installed_scheduler_pool::{
@@ -106,6 +108,7 @@ pub struct SchedulerPool<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     timeout_listeners: Mutex<Vec<(TimeoutListener, Instant)>>,
     common_handler_context: CommonHandlerContext,
     block_verification_handler_count: CountOrDefault,
+    replay_arenas: Option<Arc<JemallocArenaSet>>,
     // weak_self could be elided by changing InstalledScheduler::take_scheduler()'s receiver to
     // Arc<Self> from &Self, because SchedulerPool is used as in the form of Arc<SchedulerPool>
     // almost always. But, this would cause wasted and noisy Arc::clone()'s at every call sites.
@@ -122,6 +125,51 @@ pub struct SchedulerPool<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     scheduler_pool_sender: Sender<Weak<Self>>,
     cleaner_thread: JoinHandle<()>,
     _phantom: PhantomData<TH>,
+}
+
+fn report_replay_arena_stats(arenas: &JemallocArenaSet) {
+    if let Err(error) = Jemalloc::advance_epoch() {
+        warn!("failed to advance jemalloc epoch for replay arena stats: {error}");
+        return;
+    }
+
+    for (arena_index, arena) in arenas.iter() {
+        match arena.stats() {
+            Ok(stats) => {
+                datapoint_info!(
+                    "replay-arenas",
+                    ("arena_index", arena_index as i64, i64),
+                    ("arena_id", arena.id().as_raw() as i64, i64),
+                    ("arena_count", arenas.len() as i64, i64),
+                    ("mapped_bytes", stats.mapped as i64, i64),
+                    ("retained_bytes", stats.retained as i64, i64),
+                    ("active_bytes", stats.active as i64, i64),
+                    ("dirty_bytes", stats.dirty as i64, i64),
+                    ("muzzy_bytes", stats.muzzy as i64, i64),
+                    ("dirty_purge_sweeps", stats.dirty_purges.sweeps as i64, i64),
+                    (
+                        "dirty_purge_madvise",
+                        stats.dirty_purges.madvise as i64,
+                        i64
+                    ),
+                    ("muzzy_purge_sweeps", stats.muzzy_purges.sweeps as i64, i64),
+                    (
+                        "muzzy_purge_madvise",
+                        stats.muzzy_purges.madvise as i64,
+                        i64
+                    ),
+                );
+            }
+            Err(error) => {
+                warn!(
+                    "failed to read replay arena stats; arena_index: {arena_index}; arena_id: {}; \
+                     error: {error}",
+                    arena.id()
+                );
+                return;
+            }
+        }
+    }
 }
 
 #[derive(derive_more::Debug, Clone)]
@@ -175,6 +223,7 @@ impl CommonHandlerContext {
 pub type DefaultSchedulerPool =
     SchedulerPool<PooledScheduler<DefaultTaskHandler>, DefaultTaskHandler>;
 
+// arena metrics are reported by the cleaner thread so this also dictates how often those are reported
 const DEFAULT_POOL_CLEANER_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_POOLING_DURATION: Duration = Duration::from_secs(180);
 const DEFAULT_TIMEOUT_DURATION: Duration = Duration::from_secs(12);
@@ -201,6 +250,7 @@ where
 {
     pub fn new(
         block_verification_handler_count: CountOrDefault,
+        replay_arenas: Option<Arc<JemallocArenaSet>>,
         log_messages_bytes_limit: Option<usize>,
         transaction_status_sender: Option<TransactionStatusSender>,
         replay_vote_sender: Option<ReplayVoteSender>,
@@ -208,6 +258,7 @@ where
     ) -> Arc<Self> {
         Self::do_new(
             block_verification_handler_count,
+            replay_arenas,
             log_messages_bytes_limit,
             transaction_status_sender,
             replay_vote_sender,
@@ -222,6 +273,7 @@ where
     #[cfg(feature = "dev-context-only-utils")]
     pub fn new_for_verification(
         block_verification_handler_count: CountOrDefault,
+        replay_arenas: Option<Arc<JemallocArenaSet>>,
         log_messages_bytes_limit: Option<usize>,
         transaction_status_sender: Option<TransactionStatusSender>,
         replay_vote_sender: Option<ReplayVoteSender>,
@@ -229,6 +281,7 @@ where
     ) -> Arc<Self> {
         Self::new(
             block_verification_handler_count,
+            replay_arenas,
             log_messages_bytes_limit,
             transaction_status_sender,
             replay_vote_sender,
@@ -239,6 +292,7 @@ where
     #[allow(clippy::too_many_arguments)]
     fn do_new(
         block_verification_handler_count: CountOrDefault,
+        replay_arenas: Option<Arc<JemallocArenaSet>>,
         log_messages_bytes_limit: Option<usize>,
         transaction_status_sender: Option<TransactionStatusSender>,
         replay_vote_sender: Option<ReplayVoteSender>,
@@ -249,8 +303,20 @@ where
         timeout_duration: Duration,
     ) -> Arc<Self> {
         let (scheduler_pool_sender, scheduler_pool_receiver) = crossbeam_channel::bounded(1);
+        let cleaner_arena = replay_arenas.as_ref().and_then(|arenas| arenas.get(0));
 
         let cleaner_main_loop = move || {
+            let _arena_guard = cleaner_arena.map(|arena| {
+                arena
+                    .bind()
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "failed to bind scheduler cleaner thread to jemalloc arena {}: {error}",
+                            arena.id()
+                        )
+                    })
+                    .disable_tcache_on_drop()
+            });
             info!("cleaner_main_loop: started...");
 
             let weak_scheduler_pool: Weak<Self> = scheduler_pool_receiver.recv().unwrap();
@@ -267,6 +333,10 @@ where
                 };
 
                 let now = Instant::now();
+
+                if let Some(replay_arenas) = &scheduler_pool.replay_arenas {
+                    report_replay_arena_stats(replay_arenas);
+                }
 
                 let idle_inner_count = {
                     // Pre-allocate rather large capacity to avoid reallocation inside the lock.
@@ -353,6 +423,7 @@ where
                 prioritization_fee_cache,
             },
             block_verification_handler_count,
+            replay_arenas,
             weak_self: weak_self.clone(),
             next_scheduler_id: AtomicSchedulerId::default(),
             max_usage_queue_count,
@@ -1251,6 +1322,11 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         let scheduler_main_loop = {
             let handler_context = handler_context.clone_for_scheduler_thread();
             let session_result_sender = self.session_result_sender.clone();
+            let scheduler_arena = self
+                .pool
+                .replay_arenas
+                .as_ref()
+                .and_then(|arenas| arenas.get(0));
             // Taking new_task_receiver here is important to ensure there's a single receiver. In
             // this way, the replay stage will get .send() failures reliably, after this scheduler
             // thread died along with the single receiver.
@@ -1298,6 +1374,17 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             // like syscalls, VDSO, and even memory (de)allocation should be avoided at all costs
             // by design or by means of offloading at the last resort.
             move || {
+                let _arena_guard = scheduler_arena.map(|arena| {
+                    arena
+                        .bind()
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "failed to bind scheduler thread to jemalloc arena {}: {error}",
+                                arena.id()
+                            )
+                        })
+                        .disable_tcache_on_drop()
+                });
                 let (do_now, dont_now) = (&disconnected::<()>(), &never::<()>());
                 let dummy_receiver = |trigger| {
                     if trigger { do_now } else { dont_now }
@@ -1508,7 +1595,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             }
         };
 
-        let handler_main_loop = || {
+        let handler_main_loop = |thread_index: usize, arena: Option<Arena>| {
             let handler_context = handler_context.clone();
             let mut runnable_task_receiver = runnable_task_receiver.clone();
             let finished_blocked_task_sender = finished_blocked_task_sender.clone();
@@ -1523,6 +1610,36 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             //    `select_biased!`, which are sent from `.send_chained_channel()` in the scheduler
             //    thread for all-but-initial sessions.
             move || {
+                let _arena_guard = if let Some(arena) = arena {
+                    let arena_guard = match arena.bind() {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            let current_thread = thread::current();
+                            error!(
+                                "failed to bind unified scheduler handler thread to jemalloc \
+                                 arena; thread_index: {thread_index}; arena_id: {}; thread: \
+                                 {current_thread:?}; error: {error}",
+                                arena.id()
+                            );
+                            let _ = finished_idle_task_sender.send(Err(HandlerPanicked));
+                            panic!(
+                                "failed to bind unified scheduler handler thread {thread_index} \
+                                 to jemalloc arena {}: {error}",
+                                arena.id()
+                            );
+                        }
+                    };
+
+                    // When a slot is marked dead we stop all the handler threads replaying it. If
+                    // that happens before new handlers are created for the new fork, there's a
+                    // brief period where there are no threads bound to the arenas, which causes
+                    // jemalloc to deallocate all their memory. See also
+                    // [`agave_memory::jemalloc::ThreadArenaBinding::disable_tcache_on_drop`].
+                    Some(arena_guard.disable_tcache_on_drop())
+                } else {
+                    None
+                };
+
                 loop {
                     let (task, sender) = select_biased! {
                         recv(runnable_task_receiver.for_select()) -> message => {
@@ -1587,9 +1704,13 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         self.handler_threads = (0..handler_context.thread_count)
             .map({
                 |thx| {
+                    let arena = self.pool.replay_arenas.as_ref().and_then(|arenas| {
+                        thx.checked_rem(arenas.len())
+                            .and_then(|index| arenas.get(index))
+                    });
                     thread::Builder::new()
                         .name(format!("solScHandle{mode_char}{thx:02}"))
-                        .spawn_tracked(handler_main_loop())
+                        .spawn_tracked(handler_main_loop(thx, arena))
                         .unwrap()
                 }
             })
@@ -1930,8 +2051,10 @@ mod tests {
         S: SpawnableScheduler<TH>,
         TH: TaskHandler,
     {
+        #[allow(clippy::too_many_arguments)]
         fn do_new_for_verification(
             block_verification_handler_count: CountOrDefault,
+            replay_arenas: Option<Arc<JemallocArenaSet>>,
             log_messages_bytes_limit: Option<usize>,
             transaction_status_sender: Option<TransactionStatusSender>,
             replay_vote_sender: Option<ReplayVoteSender>,
@@ -1943,6 +2066,7 @@ mod tests {
         ) -> Arc<Self> {
             Self::do_new(
                 block_verification_handler_count,
+                replay_arenas,
                 log_messages_bytes_limit,
                 transaction_status_sender,
                 replay_vote_sender,
@@ -1958,6 +2082,7 @@ mod tests {
         // `dyn InstalledSchedulerPool` to be returned for type inference convenience.
         fn new_dyn_for_verification(
             block_verification_handler_count: CountOrDefault,
+            replay_arenas: Option<Arc<JemallocArenaSet>>,
             log_messages_bytes_limit: Option<usize>,
             transaction_status_sender: Option<TransactionStatusSender>,
             replay_vote_sender: Option<ReplayVoteSender>,
@@ -1965,6 +2090,7 @@ mod tests {
         ) -> InstalledSchedulerPoolArc {
             Self::new(
                 block_verification_handler_count,
+                replay_arenas,
                 log_messages_bytes_limit,
                 transaction_status_sender,
                 replay_vote_sender,
@@ -1994,7 +2120,8 @@ mod tests {
     fn test_scheduler_pool_new() {
         agave_logger::setup();
 
-        let pool = DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None);
+        let pool =
+            DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None, None);
 
         // this indirectly proves that there should be circular link because there's only one Arc
         // at this moment now
@@ -2008,7 +2135,8 @@ mod tests {
     fn test_scheduler_spawn() {
         agave_logger::setup();
 
-        let pool = DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None);
+        let pool =
+            DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None, None);
         let bank = Arc::new(Bank::default_for_tests());
         let context = SchedulingContext::new(bank);
         let scheduler = pool.take_scheduler(context).unwrap();
@@ -2040,6 +2168,7 @@ mod tests {
         const TEST_WAIT_FOR_IDLE_MS: u64 = TEST_MAX_POOLING_DURATION_MS + 200;
         const TEST_WAIT_FOR_IDLE: Duration = Duration::from_millis(TEST_WAIT_FOR_IDLE_MS);
         let pool_raw = DefaultSchedulerPool::do_new_for_verification(
+            None,
             None,
             None,
             None,
@@ -2101,6 +2230,7 @@ mod tests {
 
         const REDUCED_MAX_USAGE_QUEUE_COUNT: usize = 1;
         let pool_raw = DefaultSchedulerPool::do_new_for_verification(
+            None,
             None,
             None,
             None,
@@ -2181,6 +2311,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             SHORTENED_POOL_CLEANER_INTERVAL,
             SHORTENED_MAX_POOLING_DURATION,
             DEFAULT_MAX_USAGE_QUEUE_COUNT,
@@ -2224,6 +2355,7 @@ mod tests {
 
         let pool_raw =
             SchedulerPool::<PooledScheduler<ExecuteTimingCounter>, _>::do_new_for_verification(
+                None,
                 None,
                 None,
                 None,
@@ -2314,6 +2446,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             SHORTENED_POOL_CLEANER_INTERVAL,
             DEFAULT_MAX_POOLING_DURATION,
             DEFAULT_MAX_USAGE_QUEUE_COUNT,
@@ -2355,6 +2488,7 @@ mod tests {
         ]);
 
         let pool_raw = SchedulerPool::<PooledScheduler<FaultyHandler>, _>::do_new_for_verification(
+            None,
             None,
             None,
             None,
@@ -2456,7 +2590,7 @@ mod tests {
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
         let pool = SchedulerPool::<PooledScheduler<FaultyHandler>, _>::new_for_verification(
-            None, None, None, None, None,
+            None, None, None, None, None, None,
         );
         let context = SchedulingContext::new(bank.clone());
         let scheduler = pool.do_take_scheduler(context);
@@ -2543,7 +2677,7 @@ mod tests {
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
         let pool = SchedulerPool::<PooledScheduler<CountingHandler>, _>::new_for_verification(
-            None, None, None, None, None,
+            None, None, None, None, None, None,
         );
         let context = SchedulingContext::new(bank.clone());
         let scheduler = pool.do_take_scheduler(context);
@@ -2577,7 +2711,7 @@ mod tests {
     fn test_scheduler_pool_filo() {
         agave_logger::setup();
 
-        let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None, None);
+        let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None, None, None);
         let bank = Arc::new(Bank::default_for_tests());
         let context = &SchedulingContext::new(bank);
 
@@ -2604,7 +2738,7 @@ mod tests {
     fn test_scheduler_pool_context_drop_unless_reinitialized() {
         agave_logger::setup();
 
-        let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None, None);
+        let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None, None, None);
         let bank = Arc::new(Bank::default_for_tests());
         let context = &SchedulingContext::new(bank);
         let mut scheduler = pool.do_take_scheduler(context.clone());
@@ -2621,7 +2755,7 @@ mod tests {
     fn test_scheduler_pool_context_replace() {
         agave_logger::setup();
 
-        let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None, None);
+        let pool = DefaultSchedulerPool::new_for_verification(None, None, None, None, None, None);
         let old_bank = &Arc::new(Bank::default_for_tests());
         let new_bank = &Arc::new(Bank::default_for_tests());
         assert!(!Arc::ptr_eq(old_bank, new_bank));
@@ -2645,7 +2779,8 @@ mod tests {
         let bank = Bank::default_for_tests();
         let bank_forks = BankForks::new_rw_arc(bank);
         let mut bank_forks = bank_forks.write().unwrap();
-        let pool = DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None);
+        let pool =
+            DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None, None);
         bank_forks.install_scheduler_pool(pool);
     }
 
@@ -2653,7 +2788,8 @@ mod tests {
     fn test_scheduler_install_into_bank() {
         agave_logger::setup();
 
-        let pool = DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None);
+        let pool =
+            DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None, None);
 
         let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10_000);
         let bank = Bank::new_for_tests(&genesis_config);
@@ -2712,7 +2848,8 @@ mod tests {
         ));
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-        let pool = DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None);
+        let pool =
+            DefaultSchedulerPool::new_dyn_for_verification(None, None, None, None, None, None);
         let context = SchedulingContext::new(bank.clone());
 
         assert_eq!(bank.transaction_count(), 0);
@@ -2746,6 +2883,7 @@ mod tests {
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
 
         let pool_raw = DefaultSchedulerPool::do_new_for_verification(
+            None,
             None,
             None,
             None,
@@ -2883,6 +3021,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let context = SchedulingContext::new(bank.clone());
 
@@ -2952,7 +3091,7 @@ mod tests {
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
         let pool = SchedulerPool::<PooledScheduler<CountingFaultyHandler>, _>::new_for_verification(
-            None, None, None, None, None,
+            None, None, None, None, None, None,
         );
         let context = SchedulingContext::new(bank.clone());
         let scheduler = pool.do_take_scheduler(context);
@@ -3055,8 +3194,9 @@ mod tests {
 
         let bank = Bank::new_for_tests(&genesis_config);
         let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
-        let pool =
-            SchedulerPool::<PooledScheduler<StallingHandler>, _>::new(None, None, None, None, None);
+        let pool = SchedulerPool::<PooledScheduler<StallingHandler>, _>::new(
+            None, None, None, None, None, None,
+        );
 
         // This variable tracks the cumulative count of transactions since genesis, which is
         // incremented as test is progressed.
@@ -3142,6 +3282,7 @@ mod tests {
 
         let pool = SchedulerPool::<PooledScheduler<TaskAndContextChecker>, _>::new_for_verification(
             Some(4), // spawn 4 threads
+            None,
             None,
             None,
             None,
@@ -3362,6 +3503,7 @@ mod tests {
 
         let pool =
             SchedulerPool::<AsyncScheduler<TRIGGER_RACE_CONDITION>, DefaultTaskHandler>::new_dyn_for_verification(
+                None,
                 None,
                 None,
                 None,

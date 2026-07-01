@@ -30,6 +30,7 @@ use {
         tpu::{Tpu, TpuSockets},
         tvu::{AlpenglowInitializationState, Tvu, TvuConfig, TvuSockets},
     },
+    agave_memory::jemalloc::{Decay, JemallocArenaConfig, JemallocArenaSet},
     agave_snapshots::{
         SnapshotInterval, snapshot_archive_info::SnapshotArchiveInfoGetter as _,
         snapshot_config::SnapshotConfig, snapshot_hash::StartingSnapshotHashes,
@@ -171,6 +172,8 @@ use {
 };
 
 const MAX_COMPLETED_DATA_SETS_IN_CHANNEL: usize = 100_000;
+const REPLAY_ARENA_OVERSIZE_THRESHOLD: usize = 16_777_216;
+const REPLAY_ARENA_RETAIN_GROW_LIMIT: usize = 128 * 1024 * 1024;
 const WAIT_FOR_SUPERMAJORITY_THRESHOLD_PERCENT: u64 = 80;
 
 #[derive(Clone, EnumCount, EnumIter, EnumString, VariantNames, Default, IntoStaticStr, Display)]
@@ -387,6 +390,7 @@ pub struct ValidatorConfig {
     pub generator_config: Option<GeneratorConfig>,
     pub use_snapshot_archives_at_startup: UseSnapshotArchivesAtStartup,
     pub unified_scheduler_handler_threads: Option<usize>,
+    pub replay_arenas: Option<usize>,
     pub ip_echo_server_threads: NonZeroUsize,
     pub rayon_global_threads: NonZeroUsize,
     pub replay_forks_threads: NonZeroUsize,
@@ -471,6 +475,7 @@ impl ValidatorConfig {
             generator_config: None,
             use_snapshot_archives_at_startup: UseSnapshotArchivesAtStartup::default(),
             unified_scheduler_handler_threads: None,
+            replay_arenas: None,
             // Fix threadpools to small and reasonable sizes; unit tests should
             // not be creating excessive load and benches can configure more
             ip_echo_server_threads: NonZeroUsize::new(1).expect("1 is non-zero"),
@@ -1105,8 +1110,28 @@ impl Validator {
         }
         let banking_tracer_channels = banking_tracer.create_channels();
 
+        let replay_arenas = config
+            .replay_arenas
+            .map(|arena_count| {
+                JemallocArenaSet::new(
+                    arena_count,
+                    JemallocArenaConfig {
+                        dirty_decay: Decay::Never,
+                        muzzy_decay: Decay::Never,
+                        oversize_threshold: REPLAY_ARENA_OVERSIZE_THRESHOLD,
+                        retain_grow_limit: REPLAY_ARENA_RETAIN_GROW_LIMIT,
+                    },
+                )
+                .map(Arc::new)
+                .map_err(|error| {
+                    ValidatorError::Other(format!("failed to create replay arenas: {error}"))
+                })
+            })
+            .transpose()?;
+
         let scheduler_pool = DefaultSchedulerPool::new(
             config.unified_scheduler_handler_threads,
+            replay_arenas.clone(),
             config.runtime_config.log_messages_bytes_limit,
             transaction_status_sender.clone(),
             Some(replay_vote_sender.clone()),
@@ -1670,6 +1695,7 @@ impl Validator {
                 bls_sigverify_threads: config.tvu_bls_sigverify_threads,
                 turbine_xdp_sender: turbine_xdp_sender.clone(),
                 repair_xdp_sender,
+                replay_arenas: replay_arenas.clone(),
             },
             &max_slots,
             block_metadata_notifier,

@@ -964,7 +964,7 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
         .write()
         .unwrap()
         .install_scheduler_pool(DefaultSchedulerPool::new_for_verification(
-            None, None, None, None, None,
+            None, None, None, None, None, None,
         ));
 
     let child_bank = Bank::new_from_parent(bank, SlotLeader::default(), 1);

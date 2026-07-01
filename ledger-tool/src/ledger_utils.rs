@@ -416,6 +416,7 @@ pub fn load_and_process_ledger(
 
             let scheduler_pool = DefaultSchedulerPool::new(
                 unified_scheduler_handler_threads,
+                None,
                 process_options.runtime_config.log_messages_bytes_limit,
                 transaction_status_sender.clone(),
                 no_replay_vote_sender,
