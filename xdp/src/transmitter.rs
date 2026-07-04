@@ -23,10 +23,11 @@ use {
     arc_swap::ArcSwap,
     arrayvec::ArrayVec,
     aya::Ebpf,
-    crossbeam_channel::TryRecvError,
+    crossbeam_queue::ArrayQueue,
     log::info,
     std::{
         net::{IpAddr, Ipv4Addr},
+        sync::atomic::{AtomicUsize, Ordering},
         thread::Builder,
         time::Duration,
     },
@@ -382,28 +383,33 @@ impl TransmitterBuilder {
             route_monitor_handle,
         } = self;
 
-        let (drop_sender, drop_receiver) = crossbeam_channel::bounded(DROP_CHANNEL_CAP);
+        let drop_queue = Arc::new(ArrayQueue::new(DROP_CHANNEL_CAP));
+        let num_tx_loops = Arc::new(AtomicUsize::new(tx_loops.len()));
         let mut threads = vec![route_monitor_handle];
 
         threads.push(
             Builder::new()
                 .name("solTransmDrop".to_owned())
-                .spawn(move || {
-                    loop {
-                        // drop shreds in a dedicated thread so that we never lock/madvise() from
-                        // the xdp thread
-                        match drop_receiver.try_recv() {
-                            Ok(i) => {
-                                drop(i);
+                .spawn({
+                    let drop_queue = Arc::clone(&drop_queue);
+                    let num_tx_loops = Arc::clone(&num_tx_loops);
+                    move || {
+                        loop {
+                            // drop shreds in a dedicated thread so that we never lock/madvise() from
+                            // the xdp thread
+                            match drop_queue.pop() {
+                                Some(i) => {
+                                    drop(i);
+                                }
+                                None if num_tx_loops.load(Ordering::Acquire) == 0 => break,
+                                None => {
+                                    thread::sleep(Duration::from_millis(1));
+                                }
                             }
-                            Err(TryRecvError::Empty) => {
-                                thread::sleep(Duration::from_millis(1));
-                            }
-                            Err(TryRecvError::Disconnected) => break,
                         }
+                        // move the ebpf program here so it stays attached until we exit
+                        drop(maybe_ebpf);
                     }
-                    // move the ebpf program here so it stays attached until we exit
-                    drop(maybe_ebpf);
                 })
                 .unwrap(),
         );
@@ -411,16 +417,27 @@ impl TransmitterBuilder {
         let mut senders = vec![];
         for (i, tx_loop) in tx_loops.into_iter().enumerate() {
             let (sender, receiver) = crossbeam_channel::bounded(tx_channel_cap);
-            let drop_sender = drop_sender.clone();
+            let drop_queue = Arc::clone(&drop_queue);
+            let num_tx_loops = Arc::clone(&num_tx_loops);
             let atomic_router = Arc::clone(&atomic_router);
             threads.push(
                 Builder::new()
                     .name(format!("solTransmIO{i:02}"))
                     .spawn(move || {
+                        struct TxLoopCountGuard(Arc<AtomicUsize>);
+                        impl Drop for TxLoopCountGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::Release);
+                            }
+                        }
+
+                        let _guard = TxLoopCountGuard(num_tx_loops);
                         tx_loop.run(
                             receiver,
                             move |item| {
-                                let _ = drop_sender.try_send(item);
+                                if let Err(item) = drop_queue.push(item) {
+                                    drop(item);
+                                }
                             },
                             move |ip| {
                                 let r = atomic_router.load();
