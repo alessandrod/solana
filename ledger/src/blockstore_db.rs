@@ -21,7 +21,7 @@ use {
     rocksdb::{
         self, ColumnFamily, ColumnFamilyDescriptor, CompactionDecision, DB, DBCompressionType,
         DBIterator, DBPinnableSlice, IteratorMode as RocksIteratorMode, LiveFile, Options,
-        WriteBatch as RWriteBatch,
+        ReadOptions, WriteBatch as RWriteBatch,
         compaction_filter::CompactionFilter,
         compaction_filter_factory::{CompactionFilterContext, CompactionFilterFactory},
         properties as RocksProperties,
@@ -30,6 +30,7 @@ use {
     std::{
         collections::HashSet,
         ffi::{CStr, CString},
+        fmt,
         fs,
         marker::PhantomData,
         num::NonZeroUsize,
@@ -87,13 +88,26 @@ impl OldestSlot {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct Rocks {
     db: rocksdb::DB,
+    default_read_options: ReadOptions,
     access_type: AccessType,
     oldest_slot: OldestSlot,
     column_options: Arc<LedgerColumnOptions>,
     write_batch_perf_status: PerfSamplingStatus,
+}
+
+impl fmt::Debug for Rocks {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Rocks")
+            .field("db", &self.db)
+            .field("access_type", &self.access_type)
+            .field("oldest_slot", &self.oldest_slot)
+            .field("column_options", &self.column_options)
+            .field("write_batch_perf_status", &self.write_batch_perf_status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Rocks {
@@ -145,6 +159,7 @@ impl Rocks {
 
         let rocks = Rocks {
             db,
+            default_read_options: ReadOptions::default(),
             access_type: options.access_type,
             oldest_slot,
             column_options,
@@ -342,7 +357,9 @@ impl Rocks {
     }
 
     fn get_cf<K: AsRef<[u8]>>(&self, cf: &ColumnFamily, key: K) -> Result<Option<Vec<u8>>> {
-        let opt = self.db.get_cf(cf, key)?;
+        let opt = self
+            .db
+            .get_cf_opt(cf, key, &self.default_read_options)?;
         Ok(opt)
     }
 
@@ -351,7 +368,9 @@ impl Rocks {
         cf: &ColumnFamily,
         key: impl AsRef<[u8]>,
     ) -> Result<Option<DBPinnableSlice<'_>>> {
-        let opt = self.db.get_pinned_cf(cf, key)?;
+        let opt = self
+            .db
+            .get_pinned_cf_opt(cf, key, &self.default_read_options)?;
         Ok(opt)
     }
 
@@ -370,7 +389,12 @@ impl Rocks {
         I: IntoIterator<Item = &'a K>,
     {
         self.db
-            .batched_multi_get_cf(cf, keys, /*sorted_input:*/ false)
+            .batched_multi_get_cf_opt(
+                cf,
+                keys,
+                /*sorted_input:*/ false,
+                &self.default_read_options,
+            )
             .into_iter()
             .map(|out| out.map_err(BlockstoreError::RocksDb))
     }
