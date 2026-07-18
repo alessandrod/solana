@@ -374,6 +374,21 @@ impl Rocks {
         Ok(opt)
     }
 
+    fn new_pinnable_slice(&self) -> DBPinnableSlice<'_> {
+        self.db.new_pinnable_slice()
+    }
+
+    fn get_pinned_cf_into(
+        &self,
+        cf: &ColumnFamily,
+        key: impl AsRef<[u8]>,
+        value: &mut DBPinnableSlice<'_>,
+    ) -> Result<bool> {
+        Ok(self
+            .db
+            .get_pinned_cf_opt_into(cf, key, &self.default_read_options, value)?)
+    }
+
     fn put_cf<K: AsRef<[u8]>>(&self, cf: &ColumnFamily, key: K, value: &[u8]) -> Result<()> {
         self.db.put_cf(cf, key, value)?;
         Ok(())
@@ -675,6 +690,30 @@ where
 
         let key = <C as Column>::key(&index);
         let result = self.backend.get_pinned_cf(self.handle(), key);
+
+        if let Some(op_start_instant) = is_perf_enabled {
+            report_rocksdb_read_perf(
+                C::NAME,
+                PERF_METRIC_OP_NAME_GET,
+                &op_start_instant.elapsed(),
+                &self.column_options,
+            );
+        }
+        result
+    }
+
+    pub fn new_pinnable_slice(&self) -> DBPinnableSlice<'_> {
+        self.backend.new_pinnable_slice()
+    }
+
+    pub fn get_slice_into(&self, index: C::Index, value: &mut DBPinnableSlice<'_>) -> Result<bool> {
+        let is_perf_enabled = maybe_enable_rocksdb_perf(
+            self.column_options.rocks_perf_sample_interval,
+            &self.read_perf_status,
+        );
+
+        let key = <C as Column>::key(&index);
+        let result = self.backend.get_pinned_cf_into(self.handle(), key, value);
 
         if let Some(op_start_instant) = is_perf_enabled {
             report_rocksdb_read_perf(

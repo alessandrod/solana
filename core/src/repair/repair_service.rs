@@ -31,7 +31,7 @@ use {
     solana_hash::Hash,
     solana_keypair::Signer,
     solana_ledger::{
-        blockstore::Blockstore,
+        blockstore::{Blockstore, SlotMetaRepairReader},
         blockstore_meta::{BlockLocation, SlotMetaRepair},
         shred,
     },
@@ -744,6 +744,7 @@ impl RepairService {
 
     fn identify_repairs(
         blockstore: &Blockstore,
+        meta_reader: &mut SlotMetaRepairReader<'_>,
         root_bank: Arc<Bank>,
         _repair_info: &RepairInfo,
         repair_weight: &mut RepairWeight,
@@ -762,6 +763,7 @@ impl RepairService {
 
         repair_weight.get_best_weighted_repairs(
             blockstore,
+            meta_reader,
             root_bank.epoch_stakes_map(),
             root_bank.epoch_schedule(),
             MAX_ORPHANS,
@@ -871,6 +873,7 @@ impl RepairService {
 
     fn run_repair_iteration(
         blockstore: &Blockstore,
+        meta_reader: &mut SlotMetaRepairReader<'_>,
         repair_channels: &RepairChannels,
         repair_info: &RepairInfo,
         repair_tracker: &mut RepairTracker,
@@ -910,6 +913,7 @@ impl RepairService {
 
         let repairs = Self::identify_repairs(
             blockstore,
+            meta_reader,
             root_bank.clone(),
             repair_info,
             repair_weight,
@@ -979,9 +983,11 @@ impl RepairService {
             events_trace,
         };
 
+        let mut meta_reader = blockstore.meta_repair_reader();
         while !exit.load(Ordering::Relaxed) {
             Self::run_repair_iteration(
                 blockstore.as_ref(),
+                &mut meta_reader,
                 &repair_channels,
                 &repair_info,
                 &mut repair_tracker,
@@ -990,6 +996,7 @@ impl RepairService {
                 xdp_sender.as_ref(),
                 migration_status.as_ref(),
             );
+            meta_reader.reset();
             repair_tracker.repair_metrics.maybe_report();
             sleep(Duration::from_millis(REPAIR_MS));
         }
@@ -1047,6 +1054,7 @@ impl RepairService {
     /// Repairs any fork starting at the input slot (uses blockstore for fork info)
     pub fn generate_repairs_for_fork(
         blockstore: &Blockstore,
+        meta_reader: &mut SlotMetaRepairReader<'_>,
         repairs: &mut Vec<ShredRepairType>,
         max_repairs: usize,
         slot: Slot,
@@ -1056,7 +1064,7 @@ impl RepairService {
         let mut pending_slots = vec![slot];
         while repairs.len() < max_repairs && !pending_slots.is_empty() {
             let slot = pending_slots.pop().unwrap();
-            if let Some(slot_meta) = blockstore.meta_repair(slot).unwrap() {
+            if let Some(slot_meta) = meta_reader.get(slot).unwrap() {
                 let new_repairs = Self::generate_repairs_for_slot(
                     blockstore,
                     slot,
@@ -1507,9 +1515,11 @@ mod test {
         shreds.extend(shreds2);
         blockstore.insert_shreds(shreds, false).unwrap();
         let mut repair_weight = RepairWeight::new(0);
+        let mut meta_reader = blockstore.meta_repair_reader();
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut meta_reader,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1538,11 +1548,13 @@ mod test {
         // any shreds for
         blockstore.insert_shreds(shreds, false).unwrap();
         let mut repair_weight = RepairWeight::new(0);
+        let mut meta_reader = blockstore.meta_repair_reader();
 
         // Check that repair tries to patch the empty slot
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut meta_reader,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1595,10 +1607,12 @@ mod test {
             .collect();
 
         let mut repair_weight = RepairWeight::new(0);
+        let mut meta_reader = blockstore.meta_repair_reader();
         let mut repair_eligibility = RepairEligibility::default();
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut meta_reader,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1616,6 +1630,7 @@ mod test {
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut meta_reader,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1632,6 +1647,7 @@ mod test {
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut meta_reader,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1768,10 +1784,12 @@ mod test {
             vec![ShredRepairType::HighestShred(0, num_shreds_per_slot - 1)];
 
         let mut repair_weight = RepairWeight::new(0);
+        let mut meta_reader = blockstore.meta_repair_reader();
         let mut repair_eligibility = RepairEligibility::default();
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut meta_reader,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,
@@ -1789,6 +1807,7 @@ mod test {
         assert_eq!(
             repair_weight.get_best_weighted_repairs(
                 &blockstore,
+                &mut meta_reader,
                 &HashMap::new(),
                 &EpochSchedule::default(),
                 MAX_ORPHANS,

@@ -9,7 +9,10 @@ use {
     ahash::{AHashMap, AHashSet},
     solana_clock::Slot,
     solana_hash::Hash,
-    solana_ledger::{blockstore::Blockstore, blockstore_meta::SlotMetaRepair},
+    solana_ledger::{
+        blockstore::{Blockstore, SlotMetaRepairReader},
+        blockstore_meta::SlotMetaRepair,
+    },
     std::collections::HashMap,
 };
 
@@ -52,6 +55,7 @@ impl Iterator for GenericTraversal<'_> {
 pub fn get_unknown_last_index(
     tree: &HeaviestSubtreeForkChoice,
     blockstore: &Blockstore,
+    meta_reader: &mut SlotMetaRepairReader<'_>,
     slot_meta_cache: &mut AHashMap<Slot, Option<SlotMetaRepair>>,
     processed_slots: &mut AHashSet<Slot>,
     limit: usize,
@@ -65,7 +69,7 @@ pub fn get_unknown_last_index(
         }
         let slot_meta = slot_meta_cache
             .entry(slot)
-            .or_insert_with(|| blockstore.meta_repair(slot).unwrap());
+            .or_insert_with(|| meta_reader.get(slot).unwrap());
         if let Some(slot_meta) = slot_meta
             && slot_meta.last_index.is_none()
         {
@@ -97,7 +101,7 @@ pub fn get_unknown_last_index(
 /// Uses blockstore for fork information
 fn get_unrepaired_path(
     start_slot: Slot,
-    blockstore: &Blockstore,
+    meta_reader: &mut SlotMetaRepairReader<'_>,
     slot_meta_cache: &mut AHashMap<Slot, Option<SlotMetaRepair>>,
     visited: &mut AHashSet<Slot>,
 ) -> Vec<Slot> {
@@ -106,7 +110,7 @@ fn get_unrepaired_path(
     while visited.insert(slot) {
         let slot_meta = slot_meta_cache
             .entry(slot)
-            .or_insert_with(|| blockstore.meta_repair(slot).unwrap());
+            .or_insert_with(|| meta_reader.get(slot).unwrap());
         if let Some(slot_meta) = slot_meta
             && !slot_meta.is_full()
         {
@@ -126,6 +130,7 @@ fn get_unrepaired_path(
 pub fn get_closest_completion(
     tree: &HeaviestSubtreeForkChoice,
     blockstore: &Blockstore,
+    meta_reader: &mut SlotMetaRepairReader<'_>,
     root_slot: Slot,
     slot_meta_cache: &mut AHashMap<Slot, Option<SlotMetaRepair>>,
     processed_slots: &mut AHashSet<Slot>,
@@ -141,7 +146,7 @@ pub fn get_closest_completion(
         }
         let slot_meta = slot_meta_cache
             .entry(slot)
-            .or_insert_with(|| blockstore.meta_repair(slot).unwrap());
+            .or_insert_with(|| meta_reader.get(slot).unwrap());
         if let Some(slot_meta) = slot_meta {
             if slot_meta.is_full() {
                 continue;
@@ -195,7 +200,7 @@ pub fn get_closest_completion(
             break;
         }
         // attempt to repair heaviest slots starting with their parents
-        let path = get_unrepaired_path(slot, blockstore, slot_meta_cache, &mut visited);
+        let path = get_unrepaired_path(slot, meta_reader, slot_meta_cache, &mut visited);
         for path_slot in path {
             if repairs.len() >= limit {
                 break;
@@ -232,6 +237,7 @@ pub mod test {
     #[test]
     fn test_get_unknown_last_index() {
         let (blockstore, heaviest_subtree_fork_choice) = setup_forks();
+        let mut meta_reader = blockstore.meta_repair_reader();
         let last_shred = blockstore.meta(0).unwrap().unwrap().received;
         let mut slot_meta_cache = AHashMap::default();
         let mut processed_slots = AHashSet::default();
@@ -239,6 +245,7 @@ pub mod test {
         let repairs = get_unknown_last_index(
             &heaviest_subtree_fork_choice,
             &blockstore,
+            &mut meta_reader,
             &mut slot_meta_cache,
             &mut processed_slots,
             10,
@@ -257,6 +264,7 @@ pub mod test {
         let repairs = get_unknown_last_index(
             &heaviest_subtree_fork_choice,
             &blockstore,
+            &mut meta_reader,
             &mut slot_meta_cache,
             &mut processed_slots,
             10,
@@ -268,12 +276,14 @@ pub mod test {
     #[test]
     fn test_get_closest_completion() {
         let (blockstore, heaviest_subtree_fork_choice) = setup_forks();
+        let mut meta_reader = blockstore.meta_repair_reader();
         let mut slot_meta_cache = AHashMap::default();
         let mut processed_slots = AHashSet::default();
         let mut outstanding_requests = HashMap::new();
         let (repairs, _) = get_closest_completion(
             &heaviest_subtree_fork_choice,
             &blockstore,
+            &mut meta_reader,
             0, // root_slot
             &mut slot_meta_cache,
             &mut processed_slots,
@@ -295,6 +305,7 @@ pub mod test {
             100,
             Hash::default(),
         );
+        let mut meta_reader = blockstore.meta_repair_reader();
         let heaviest_subtree_fork_choice = HeaviestSubtreeForkChoice::new_from_tree(forks);
         let mut slot_meta_cache = AHashMap::default();
         let mut processed_slots = AHashSet::default();
@@ -304,6 +315,7 @@ pub mod test {
         let (repairs, _) = get_closest_completion(
             &heaviest_subtree_fork_choice,
             &blockstore,
+            &mut meta_reader,
             0, // root_slot
             &mut slot_meta_cache,
             &mut processed_slots,
@@ -317,6 +329,7 @@ pub mod test {
         let (repairs, _) = get_closest_completion(
             &heaviest_subtree_fork_choice,
             &blockstore,
+            &mut meta_reader,
             0, // root_slot
             &mut slot_meta_cache,
             &mut processed_slots,
@@ -331,6 +344,7 @@ pub mod test {
         let (repairs, _) = get_closest_completion(
             &heaviest_subtree_fork_choice,
             &blockstore,
+            &mut meta_reader,
             0, // root_slot
             &mut slot_meta_cache,
             &mut processed_slots,

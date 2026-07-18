@@ -350,6 +350,27 @@ fn test_put_get_simple() {
 }
 
 #[test]
+fn test_meta_repair_reader() {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+
+    let mut meta = SlotMeta::new(7, Some(6));
+    meta.consumed = 11;
+    meta.received = 13;
+    meta.next_slots = vec![8, 9];
+    blockstore.meta_cf.put(meta.slot, &meta).unwrap();
+
+    let mut reader = blockstore.meta_repair_reader();
+    assert_eq!(reader.get(7).unwrap(), blockstore.meta_repair(7).unwrap());
+    assert_eq!(reader.get(10).unwrap(), None);
+    reader.reset();
+
+    meta.received = 14;
+    blockstore.meta_cf.put(meta.slot, &meta).unwrap();
+    assert_eq!(reader.get(7).unwrap().unwrap().received, 14);
+}
+
+#[test]
 fn test_multi_get() {
     const TEST_PUT_ENTRY_COUNT: usize = 100;
     let ledger_path = get_tmp_ledger_path_auto_delete!();

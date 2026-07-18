@@ -44,7 +44,7 @@ use {
     parking_lot::{FairMutex, FairMutexGuard},
     rand::Rng,
     rayon::iter::{IntoParallelIterator, ParallelIterator},
-    rocksdb::LiveFile,
+    rocksdb::{DBPinnableSlice, LiveFile},
     solana_account::ReadableAccount,
     solana_address_lookup_table_interface::state::AddressLookupTable,
     solana_clock::{Slot, UnixTimestamp},
@@ -286,6 +286,26 @@ struct SwitchBlockLock(FairMutex<()>);
 
 struct SwitchBlockGuard<'a> {
     _guard: FairMutexGuard<'a, ()>,
+}
+
+/// Reuses RocksDB result storage across repeated reads of slot metadata for repair.
+pub struct SlotMetaRepairReader<'a> {
+    meta_cf: &'a LedgerColumn<cf::SlotMeta>,
+    value: DBPinnableSlice<'a>,
+}
+
+impl SlotMetaRepairReader<'_> {
+    pub fn get(&mut self, slot: Slot) -> Result<Option<SlotMetaRepair>> {
+        if !self.meta_cf.get_slice_into(slot, &mut self.value)? {
+            return Ok(None);
+        }
+        Ok(Some(wincode::deserialize(self.value.as_ref())?))
+    }
+
+    /// Releases any value pinned by the last read while retaining reusable buffer capacity.
+    pub fn reset(&mut self) {
+        self.value.reset();
+    }
 }
 
 impl SwitchBlockLock {
@@ -1023,6 +1043,15 @@ impl Blockstore {
             .as_deref()
             .map(|bytes| Ok(wincode::deserialize::<SlotMetaRepair>(bytes)?))
             .transpose()
+    }
+
+    /// Creates a reader that reuses its RocksDB result storage across calls.
+    pub fn meta_repair_reader(&self) -> SlotMetaRepairReader<'_> {
+        let meta_cf = &self.meta_cf;
+        SlotMetaRepairReader {
+            meta_cf,
+            value: meta_cf.new_pinnable_slice(),
+        }
     }
 
     /// Returns the SlotMeta of the specified slot from the specified location
