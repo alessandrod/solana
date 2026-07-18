@@ -9,7 +9,8 @@ use {
         ancestor_iterator::AncestorIterator,
         blockstore::column::{TypedColumn, columns as cf},
         blockstore_db::{
-            DBPinnedT, IteratorDirection, IteratorMode, LedgerColumn, Rocks, WriteBatch,
+            DBPinnableSlice, DBPinnedT, IteratorDirection, IteratorMode, LedgerColumn, Rocks,
+            WriteBatch,
         },
         blockstore_meta::*,
         blockstore_options::{
@@ -44,7 +45,7 @@ use {
     parking_lot::{FairMutex, FairMutexGuard},
     rand::Rng,
     rayon::iter::{IntoParallelIterator, ParallelIterator},
-    rocksdb::{DBPinnableSlice, LiveFile},
+    rocksdb::LiveFile,
     solana_account::ReadableAccount,
     solana_address_lookup_table_interface::state::AddressLookupTable,
     solana_clock::{Slot, UnixTimestamp},
@@ -302,7 +303,7 @@ impl SlotMetaRepairReader<'_> {
         Ok(Some(wincode::deserialize(self.value.as_ref())?))
     }
 
-    /// Releases any value pinned by the last read while retaining reusable buffer capacity.
+    /// Releases any value pinned by the last read while retaining reusable allocation capacity.
     pub fn reset(&mut self) {
         self.value.reset();
     }
@@ -1050,8 +1051,13 @@ impl Blockstore {
         let meta_cf = &self.meta_cf;
         SlotMetaRepairReader {
             meta_cf,
-            value: meta_cf.new_pinnable_slice(),
+            value: self.new_pinnable_slice(),
         }
+    }
+
+    /// Creates reusable storage for RocksDB point-read results.
+    pub fn new_pinnable_slice(&self) -> DBPinnableSlice<'_> {
+        self.db.new_pinnable_slice()
     }
 
     /// Returns the SlotMeta of the specified slot from the specified location
@@ -1124,6 +1130,7 @@ impl Blockstore {
         false
     }
 
+    #[cfg(test)]
     fn erasure_meta(&self, erasure_set: ErasureSetId) -> Result<Option<ErasureMeta>> {
         let (slot, fec_set_index) = erasure_set.store_key();
         self.erasure_meta_cf.get((slot, u64::from(fec_set_index)))
@@ -1776,6 +1783,7 @@ impl Blockstore {
             IntoIter: ExactSizeIterator,
         >,
         is_trusted: bool,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
         shred_insertion_tracker: &mut ShredInsertionTracker<'a>,
         metrics: &mut BlockstoreInsertionMetrics,
     ) {
@@ -1799,6 +1807,7 @@ impl Blockstore {
                         &mut pending_recv_range,
                         is_trusted,
                         shred_source,
+                        pinnable_slice,
                     ) {
                         Err(InsertDataShredError::Exists) => {
                             if is_repaired {
@@ -1836,6 +1845,7 @@ impl Blockstore {
                         shred_insertion_tracker,
                         is_trusted,
                         shred_source,
+                        pinnable_slice,
                     ) {
                         Err(InsertCodingShredError::Exists) => {
                             metrics.num_coding_shreds_exists += 1;
@@ -1940,6 +1950,7 @@ impl Blockstore {
     fn handle_shred_recovery(
         &self,
         shred_recovery_context: &mut ShredRecoveryContext,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
         shred_insertion_tracker: &mut ShredInsertionTracker,
         is_trusted: bool,
         metrics: &mut BlockstoreInsertionMetrics,
@@ -1964,6 +1975,7 @@ impl Blockstore {
                 &mut pending_recv_range,
                 is_trusted,
                 ShredSource::Recovered,
+                pinnable_slice,
             ) {
                 Err(InsertDataShredError::Exists) => &mut metrics.num_recovered_exists,
                 Err(InsertDataShredError::InvalidShred) => {
@@ -2340,6 +2352,7 @@ impl Blockstore {
     ///    integrity checks.
     ///  - `shred_recovery_context`: recovery-time dependencies and policy for
     ///    erasure recovery. `None` disables recovery.
+    ///  - `pinnable_slice`: reusable storage for RocksDB point-read results.
     ///  - `metrics`: the metric for reporting detailed stats
     ///
     /// On success, the function returns an Ok result with a vector of
@@ -2358,6 +2371,7 @@ impl Blockstore {
         // from another leader, we need to try erasure recovery and retransmit
         // recovered shreds.
         shred_recovery_context: Option<&mut ShredRecoveryContext>,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
         metrics: &mut BlockstoreInsertionMetrics,
     ) -> Result<InsertResults> {
         let mut total_start = Measure::start("Total elapsed");
@@ -2373,6 +2387,7 @@ impl Blockstore {
             shreds,
             is_trusted,
             shred_recovery_context,
+            pinnable_slice,
             metrics,
         );
 
@@ -2393,16 +2408,24 @@ impl Blockstore {
         >,
         is_trusted: bool,
         shred_recovery_context: Option<&mut ShredRecoveryContext>,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
         metrics: &mut BlockstoreInsertionMetrics,
     ) -> Result<InsertResults> {
         let shreds = shreds.into_iter();
         let mut shred_insertion_tracker =
             ShredInsertionTracker::new(shreds.len(), self.get_write_batch()?);
 
-        self.attempt_shred_insertion(shreds, is_trusted, &mut shred_insertion_tracker, metrics);
+        self.attempt_shred_insertion(
+            shreds,
+            is_trusted,
+            pinnable_slice,
+            &mut shred_insertion_tracker,
+            metrics,
+        );
         if let Some(shred_recovery_context) = shred_recovery_context {
             self.handle_shred_recovery(
                 shred_recovery_context,
+                pinnable_slice,
                 &mut shred_insertion_tracker,
                 is_trusted,
                 metrics,
@@ -2464,12 +2487,14 @@ impl Blockstore {
     where
         F: Fn(PossibleDuplicateShred),
     {
+        let mut pinnable_slice = self.new_pinnable_slice();
         self.insert_shreds_at_location_handle_duplicate(
             shreds
                 .into_iter()
                 .map(|(shred, is_repaired)| (shred, is_repaired, BlockLocation::Original)),
             is_trusted,
             shred_recovery_context,
+            &mut pinnable_slice,
             handle_duplicate,
             metrics,
         )
@@ -2480,6 +2505,7 @@ impl Blockstore {
     /// Additionally attempts to recover and retransmit recovered shreds (also identifying
     /// and handling duplicate shreds). Broadcast stage should instead call
     /// Blockstore::insert_shreds when inserting own shreds during leader slots.
+    /// `pinnable_slice` must have been created by this blockstore and can be reused across calls.
     pub fn insert_shreds_at_location_handle_duplicate<'a, F>(
         &self,
         shreds: impl IntoIterator<
@@ -2488,6 +2514,7 @@ impl Blockstore {
         >,
         is_trusted: bool,
         shred_recovery_context: &mut ShredRecoveryContext,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
         handle_duplicate: &F,
         metrics: &mut BlockstoreInsertionMetrics,
     ) -> Result<Vec<CompletedDataSetInfo>>
@@ -2497,7 +2524,13 @@ impl Blockstore {
         let InsertResults {
             completed_data_set_infos,
             duplicate_shreds,
-        } = self.do_insert_shreds(shreds, is_trusted, Some(shred_recovery_context), metrics)?;
+        } = self.do_insert_shreds(
+            shreds,
+            is_trusted,
+            Some(shred_recovery_context),
+            pinnable_slice,
+            metrics,
+        )?;
 
         for shred in duplicate_shreds {
             handle_duplicate(shred);
@@ -2582,11 +2615,13 @@ impl Blockstore {
         let shreds = shreds.into_iter().map(|shred| {
             (Cow::Owned(shred), /*is_repaired:*/ false, to_location)
         });
+        let mut pinnable_slice = self.new_pinnable_slice();
         self.do_insert_shreds_locked(
             lock,
             shreds,
             true, // is_trusted
             None, // should_recover_shreds
+            &mut pinnable_slice,
             &mut BlockstoreInsertionMetrics::default(),
         )?;
 
@@ -2684,10 +2719,12 @@ impl Blockstore {
         let shreds = shreds
             .into_iter()
             .map(|shred| (shred, /*is_repaired:*/ false, BlockLocation::Original));
+        let mut pinnable_slice = self.new_pinnable_slice();
         let insert_results = self.do_insert_shreds(
             shreds,
             is_trusted,
             None, // Skip recovery for locally produced shreds.
+            &mut pinnable_slice,
             &mut BlockstoreInsertionMetrics::default(),
         )?;
         Ok(insert_results.completed_data_set_infos)
@@ -2705,6 +2742,7 @@ impl Blockstore {
 
     #[cfg(test)]
     fn insert_shred_return_duplicate(&self, shred: Shred) -> Vec<PossibleDuplicateShred> {
+        let mut pinnable_slice = self.new_pinnable_slice();
         let insert_results = self
             .do_insert_shreds(
                 [(
@@ -2714,6 +2752,7 @@ impl Blockstore {
                 )],
                 false,
                 None, // Skip recovery for this direct insertion path.
+                &mut pinnable_slice,
                 &mut BlockstoreInsertionMetrics::default(),
             )
             .unwrap();
@@ -2740,13 +2779,14 @@ impl Blockstore {
     /// - `shred_insertion_tracker`: collection of shred insertion tracking data.
     /// - `is_trusted`: if false, duplicate and integrity checks are applied.
     /// - `shred_source`: the source of the shred.
-    /// - `metrics`: insertion metrics to update.
+    /// - `pinnable_slice`: reusable storage for RocksDB point-read results.
     fn check_insert_coding_shred<'a>(
         &self,
         shred: Cow<'a, Shred>,
         shred_insertion_tracker: &mut ShredInsertionTracker<'a>,
         is_trusted: bool,
         shred_source: ShredSource,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
     ) -> std::result::Result<(), InsertCodingShredError> {
         let slot = shred.slot();
         let shred_index = u64::from(shred.index());
@@ -2767,6 +2807,7 @@ impl Blockstore {
             BlockLocation::Original,
             index_working_set,
             index_meta_time_us,
+            pinnable_slice,
         )?;
 
         let index_meta = &mut index_meta_working_set_entry.index;
@@ -2774,7 +2815,10 @@ impl Blockstore {
 
         if let HashMapEntry::Vacant(entry) =
             merkle_root_metas.entry((BlockLocation::Original, erasure_set))
-            && let Some(meta) = self.merkle_root_meta(erasure_set).unwrap()
+            && let Some(meta) = self
+                .merkle_root_meta_cf
+                .get_with_pinnable_slice(erasure_set.store_key(), pinnable_slice)
+                .unwrap()
         {
             entry.insert(WorkingEntry::Clean(meta));
         }
@@ -2811,7 +2855,9 @@ impl Blockstore {
         }
 
         let erasure_meta_entry = erasure_metas.entry(erasure_set).or_insert_with(|| {
-            self.erasure_meta(erasure_set)
+            let (slot, fec_set_index) = erasure_set.store_key();
+            self.erasure_meta_cf
+                .get_with_pinnable_slice((slot, u64::from(fec_set_index)), pinnable_slice)
                 .expect("Expect database get to succeed")
                 .map(WorkingEntry::Clean)
                 .unwrap_or_else(|| {
@@ -2976,6 +3022,7 @@ impl Blockstore {
     /// - `is_trusted`: if false, this function will check whether the
     ///   input shred is duplicate.
     /// - `shred_source`: the source of the shred.
+    /// - `pinnable_slice`: reusable storage for RocksDB point-read results.
     fn check_insert_data_shred<'a>(
         &self,
         shred: Cow<'a, Shred>,
@@ -2984,6 +3031,7 @@ impl Blockstore {
         pending_recv_range: &mut Option<PendingShredRecvRange>,
         is_trusted: bool,
         shred_source: ShredSource,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
     ) -> std::result::Result<(), InsertDataShredError> {
         let slot = shred.slot();
         let shred_index = u64::from(shred.index());
@@ -3000,21 +3048,39 @@ impl Blockstore {
             newly_completed_data_sets,
         } = shred_insertion_tracker;
 
-        let index_meta_working_set_entry =
-            self.get_index_meta_entry(slot, location, index_working_set, index_meta_time_us)?;
+        let index_meta_working_set_entry = self.get_index_meta_entry(
+            slot,
+            location,
+            index_working_set,
+            index_meta_time_us,
+            pinnable_slice,
+        )?;
         let index_meta = &mut index_meta_working_set_entry.index;
         let shred_parent_slot = shred
             .parent()
             .map_err(|_| InsertDataShredError::InvalidShred)?;
-        let slot_meta_entry =
-            self.get_slot_meta_entry(slot_meta_working_set, slot, location, shred_parent_slot)?;
+        let slot_meta_entry = self.get_slot_meta_entry(
+            slot_meta_working_set,
+            slot,
+            location,
+            shred_parent_slot,
+            pinnable_slice,
+        )?;
 
         let slot_meta = &mut slot_meta_entry.new_slot_meta.borrow_mut();
         let erasure_set = shred.erasure_set();
         if let HashMapEntry::Vacant(entry) = merkle_root_metas.entry((location, erasure_set))
-            && let Some(meta) = self
-                .merkle_root_meta_from_location(erasure_set, location)
-                .unwrap()
+            && let Some(meta) = match location {
+                BlockLocation::Original => self
+                    .merkle_root_meta_cf
+                    .get_with_pinnable_slice(erasure_set.store_key(), pinnable_slice),
+                BlockLocation::Alternate { block_id } => {
+                    let (slot, fec_set_index) = erasure_set.store_key();
+                    self.alt_merkle_root_meta_cf
+                        .get_with_pinnable_slice((slot, block_id, fec_set_index), pinnable_slice)
+                }
+            }
+            .unwrap()
         {
             entry.insert(WorkingEntry::Clean(meta));
         }
@@ -3126,7 +3192,12 @@ impl Blockstore {
             location,
         );
         if let BTreeMapEntry::Vacant(entry) = erasure_metas.entry(erasure_set)
-            && let Some(meta) = self.erasure_meta(erasure_set).unwrap()
+            && let Some(meta) = {
+                let (slot, fec_set_index) = erasure_set.store_key();
+                self.erasure_meta_cf
+                    .get_with_pinnable_slice((slot, u64::from(fec_set_index)), pinnable_slice)
+                    .unwrap()
+            }
         {
             entry.insert(WorkingEntry::Clean(meta));
         }
@@ -6222,12 +6293,20 @@ impl Blockstore {
         slot: Slot,
         location: BlockLocation,
         parent_slot: Slot,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
     ) -> Result<&'a mut SlotMetaWorkingSetEntry> {
         // Check if we've already inserted the slot metadata for this shred's slot
         let entry = match slot_meta_working_set.entry((location, slot)) {
             HashMapEntry::Occupied(occupied_entry) => occupied_entry.into_mut(),
             HashMapEntry::Vacant(vacant_entry) => {
-                let meta = self.meta_from_location(slot, location)?;
+                let meta = match location {
+                    BlockLocation::Original => {
+                        self.meta_cf.get_with_pinnable_slice(slot, pinnable_slice)?
+                    }
+                    BlockLocation::Alternate { block_id } => self
+                        .alt_meta_cf
+                        .get_with_pinnable_slice((slot, block_id), pinnable_slice)?,
+                };
                 // Insert a new 2-tuple of the metadata (working copy, backup copy)
                 let slot_meta_entry = if let Some(mut meta) = meta {
                     let backup = Some(meta.clone());
@@ -6299,14 +6378,21 @@ impl Blockstore {
         location: BlockLocation,
         index_working_set: &'a mut HashMap<(BlockLocation, u64), IndexMetaWorkingSetEntry>,
         index_meta_time_us: &mut u64,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
     ) -> Result<&'a mut IndexMetaWorkingSetEntry> {
         let mut total_start = Measure::start("Total elapsed");
         let index_meta_entry = match index_working_set.entry((location, slot)) {
             HashMapEntry::Occupied(occupied_entry) => occupied_entry.into_mut(),
             HashMapEntry::Vacant(vacant_entry) => {
-                let index = self
-                    .get_index_from_location(slot, location)?
-                    .unwrap_or_else(|| Index::new(slot));
+                let index = match location {
+                    BlockLocation::Original => self
+                        .index_cf
+                        .get_with_pinnable_slice(slot, pinnable_slice)?,
+                    BlockLocation::Alternate { block_id } => self
+                        .alt_index_cf
+                        .get_with_pinnable_slice((slot, block_id), pinnable_slice)?,
+                }
+                .unwrap_or_else(|| Index::new(slot));
                 let index_entry = IndexMetaWorkingSetEntry {
                     index,
                     did_insert_occur: false,

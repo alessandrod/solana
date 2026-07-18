@@ -1,4 +1,4 @@
-pub use rocksdb::Direction as IteratorDirection;
+pub use rocksdb::{DBPinnableSlice, Direction as IteratorDirection};
 use {
     crate::{
         blockstore::{
@@ -20,8 +20,8 @@ use {
     prost::Message,
     rocksdb::{
         self, ColumnFamily, ColumnFamilyDescriptor, CompactionDecision, DB, DBCompressionType,
-        DBIterator, DBPinnableSlice, IteratorMode as RocksIteratorMode, LiveFile, Options,
-        ReadOptions, WriteBatch as RWriteBatch,
+        DBIterator, IteratorMode as RocksIteratorMode, LiveFile, Options, ReadOptions,
+        WriteBatch as RWriteBatch,
         compaction_filter::CompactionFilter,
         compaction_filter_factory::{CompactionFilterContext, CompactionFilterFactory},
         properties as RocksProperties,
@@ -374,7 +374,7 @@ impl Rocks {
         Ok(opt)
     }
 
-    fn new_pinnable_slice(&self) -> DBPinnableSlice<'_> {
+    pub(crate) fn new_pinnable_slice(&self) -> DBPinnableSlice<'_> {
         self.db.new_pinnable_slice()
     }
 
@@ -702,10 +702,6 @@ where
         result
     }
 
-    pub fn new_pinnable_slice(&self) -> DBPinnableSlice<'_> {
-        self.backend.new_pinnable_slice()
-    }
-
     pub fn get_slice_into(&self, index: C::Index, value: &mut DBPinnableSlice<'_>) -> Result<bool> {
         let is_perf_enabled = maybe_enable_rocksdb_perf(
             self.column_options.rocks_perf_sample_interval,
@@ -953,6 +949,19 @@ where
     pub fn get(&self, index: C::Index) -> Result<Option<C::Type>> {
         let key = <C as Column>::key(&index);
         self.get_raw(key)
+    }
+
+    pub(crate) fn get_with_pinnable_slice(
+        &self,
+        index: C::Index,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
+    ) -> Result<Option<C::Type>> {
+        if !self.get_slice_into(index, pinnable_slice)? {
+            return Ok(None);
+        }
+        let result = C::deserialize(pinnable_slice.as_ref()).map(Some);
+        pinnable_slice.reset();
+        result
     }
 
     pub fn get_raw<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<C::Type>> {
