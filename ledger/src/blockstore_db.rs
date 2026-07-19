@@ -28,6 +28,7 @@ use {
     },
     solana_clock::Slot,
     std::{
+        cell::RefCell,
         collections::HashSet,
         ffi::{CStr, CString},
         fs,
@@ -48,6 +49,12 @@ use {
 const BLOCKSTORE_METRICS_ERROR: i64 = -1;
 
 const MAX_WRITE_BUFFER_SIZE: u64 = 256 * 1024 * 1024; // 256MB
+
+thread_local! {
+    static PINNABLE_SLICE: RefCell<Option<DBPinnableSlice<'static>>> = const {
+        RefCell::new(None)
+    };
+}
 
 // SST files older than this value will be picked up for compaction. This value
 // was chosen to be one day to strike a balance between storage getting
@@ -94,6 +101,14 @@ pub(crate) struct Rocks {
     oldest_slot: OldestSlot,
     column_options: Arc<LedgerColumnOptions>,
     write_batch_perf_status: PerfSamplingStatus,
+}
+
+struct PinnableSliceGuard<'a, 'db>(&'a mut DBPinnableSlice<'db>);
+
+impl Drop for PinnableSliceGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.0.reset();
+    }
 }
 
 impl Rocks {
@@ -341,11 +356,6 @@ impl Rocks {
             .expect("should never get an unknown column")
     }
 
-    fn get_cf<K: AsRef<[u8]>>(&self, cf: &ColumnFamily, key: K) -> Result<Option<Vec<u8>>> {
-        let opt = self.db.get_cf(cf, key)?;
-        Ok(opt)
-    }
-
     fn get_pinned_cf(
         &self,
         cf: &ColumnFamily,
@@ -353,6 +363,54 @@ impl Rocks {
     ) -> Result<Option<DBPinnableSlice<'_>>> {
         let opt = self.db.get_pinned_cf(cf, key)?;
         Ok(opt)
+    }
+
+    fn read_pinned_cf_with<K, T, F>(
+        &self,
+        cf: &ColumnFamily,
+        key: K,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
+        consume: F,
+    ) -> Result<T>
+    where
+        K: AsRef<[u8]>,
+        F: for<'a> FnOnce(Option<&'a [u8]>) -> Result<T>,
+    {
+        let pinnable_slice = PinnableSliceGuard(pinnable_slice);
+        let found = self.db.get_pinned_cf_into(cf, key, pinnable_slice.0)?;
+        consume(found.then(|| pinnable_slice.0.as_ref()))
+    }
+
+    fn get_pinned_cf_with<K, T, F>(&self, cf: &ColumnFamily, key: K, consume: F) -> Result<T>
+    where
+        K: AsRef<[u8]>,
+        F: for<'a> FnOnce(Option<&'a [u8]>) -> Result<T>,
+    {
+        let key = key.as_ref();
+        let mut consume = Some(consume);
+        match PINNABLE_SLICE.try_with(|pinnable_slice| {
+            let Ok(mut pinnable_slice) = pinnable_slice.try_borrow_mut() else {
+                let mut value = self.db.new_pinnable_slice();
+                return self.read_pinned_cf_with(cf, key, &mut value, consume.take().unwrap());
+            };
+            let pinnable_slice = pinnable_slice.get_or_insert_with(|| {
+                let value = self.db.new_pinnable_slice();
+                // SAFETY: The slice is empty here and every read through this thread-local value
+                // is scoped by `PinnableSliceGuard`, which resets the slice before the database
+                // borrow ends. Thus, the cached slice never holds database-backed resources while
+                // idle, and no reference into it can escape the consuming callback.
+                unsafe {
+                    std::mem::transmute::<DBPinnableSlice<'_>, DBPinnableSlice<'static>>(value)
+                }
+            });
+            self.read_pinned_cf_with(cf, key, pinnable_slice, consume.take().unwrap())
+        }) {
+            Ok(result) => result,
+            Err(_) => {
+                let mut value = self.db.new_pinnable_slice();
+                self.read_pinned_cf_with(cf, key, &mut value, consume.take().unwrap())
+            }
+        }
     }
 
     fn put_cf<K: AsRef<[u8]>>(&self, cf: &ColumnFamily, key: K, value: &[u8]) -> Result<()> {
@@ -623,14 +681,18 @@ impl<C> LedgerColumn<C>
 where
     C: Column + ColumnName,
 {
-    pub fn get_bytes(&self, index: C::Index) -> Result<Option<Vec<u8>>> {
+    fn get_raw_with<K, T, F>(&self, key: K, decode: F) -> Result<Option<T>>
+    where
+        K: AsRef<[u8]>,
+        F: for<'a> FnOnce(&'a [u8]) -> Result<T>,
+    {
         let is_perf_enabled = maybe_enable_rocksdb_perf(
             self.column_options.rocks_perf_sample_interval,
             &self.read_perf_status,
         );
-
-        let key = <C as Column>::key(&index);
-        let result = self.backend.get_cf(self.handle(), key);
+        let result = self
+            .backend
+            .get_pinned_cf_with(self.handle(), key, |value| value.map(decode).transpose());
 
         if let Some(op_start_instant) = is_perf_enabled {
             report_rocksdb_read_perf(
@@ -641,6 +703,18 @@ where
             );
         }
         result
+    }
+
+    pub(crate) fn get_with<T, F>(&self, index: C::Index, decode: F) -> Result<Option<T>>
+    where
+        F: for<'a> FnOnce(&'a [u8]) -> Result<T>,
+    {
+        let key = <C as Column>::key(&index);
+        self.get_raw_with(key, decode)
+    }
+
+    pub fn get_bytes(&self, index: C::Index) -> Result<Option<Vec<u8>>> {
+        self.get_with(index, |bytes| Ok(bytes.to_vec()))
     }
 
     pub fn get_slice(&self, index: C::Index) -> Result<Option<DBPinnableSlice<'_>>> {
@@ -888,30 +962,11 @@ where
     }
 
     pub fn get(&self, index: C::Index) -> Result<Option<C::Type>> {
-        let key = <C as Column>::key(&index);
-        self.get_raw(key)
+        self.get_with(index, C::deserialize)
     }
 
     pub fn get_raw<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<C::Type>> {
-        let mut result = Ok(None);
-        let is_perf_enabled = maybe_enable_rocksdb_perf(
-            self.column_options.rocks_perf_sample_interval,
-            &self.read_perf_status,
-        );
-        if let Some(pinnable_slice) = self.backend.get_pinned_cf(self.handle(), key)? {
-            let value = C::deserialize(pinnable_slice.as_ref())?;
-            result = Ok(Some(value))
-        }
-
-        if let Some(op_start_instant) = is_perf_enabled {
-            report_rocksdb_read_perf(
-                C::NAME,
-                PERF_METRIC_OP_NAME_GET,
-                &op_start_instant.elapsed(),
-                &self.column_options,
-            );
-        }
-        result
+        self.get_raw_with(key, C::deserialize)
     }
 
     pub fn put(&self, index: C::Index, value: &C::Type) -> Result<()> {
@@ -953,28 +1008,7 @@ where
     C: ProtobufColumn + ColumnName,
 {
     pub fn get_protobuf(&self, index: C::Index) -> Result<Option<C::Type>> {
-        let is_perf_enabled = maybe_enable_rocksdb_perf(
-            self.column_options.rocks_perf_sample_interval,
-            &self.read_perf_status,
-        );
-
-        let key = <C as Column>::key(&index);
-        let result = self.backend.get_pinned_cf(self.handle(), key);
-
-        if let Some(op_start_instant) = is_perf_enabled {
-            report_rocksdb_read_perf(
-                C::NAME,
-                PERF_METRIC_OP_NAME_GET,
-                &op_start_instant.elapsed(),
-                &self.column_options,
-            );
-        }
-
-        if let Some(pinnable_slice) = result? {
-            Ok(Some(C::Type::decode(pinnable_slice.as_ref())?))
-        } else {
-            Ok(None)
-        }
+        self.get_with(index, |bytes| Ok(C::Type::decode(bytes)?))
     }
 
     pub fn put_protobuf(&self, index: C::Index, value: &C::Type) -> Result<()> {
@@ -1279,6 +1313,30 @@ pub mod tests {
             Rocks::columns().len(),
             Rocks::cf_descriptors(&path, &options, &oldest_slot).len()
         );
+    }
+
+    #[test]
+    fn test_reentrant_pinnable_slice_read() {
+        let temp_dir = tempdir().unwrap();
+        let rocks =
+            Rocks::open(temp_dir.path().to_path_buf(), BlockstoreOptions::default()).unwrap();
+        let cf = rocks.cf_handle(ShredData::NAME);
+        let outer_key = ShredData::key(&(0, 0));
+        let inner_key = ShredData::key(&(0, 1));
+        rocks.put_cf(cf, outer_key, b"outer").unwrap();
+        rocks.put_cf(cf, inner_key, b"inner").unwrap();
+
+        let outer = rocks
+            .get_pinned_cf_with(cf, outer_key, |outer| {
+                let outer = outer.unwrap();
+                let inner =
+                    rocks.get_pinned_cf_with(cf, inner_key, |inner| Ok(inner.unwrap().to_vec()))?;
+                assert_eq!(inner, b"inner");
+                assert_eq!(outer, b"outer");
+                Ok(outer.to_vec())
+            })
+            .unwrap();
+        assert_eq!(outer, b"outer");
     }
 
     #[test]

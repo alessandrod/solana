@@ -8,9 +8,7 @@ use {
     crate::{
         ancestor_iterator::AncestorIterator,
         blockstore::column::{TypedColumn, columns as cf},
-        blockstore_db::{
-            DBPinnedT, IteratorDirection, IteratorMode, LedgerColumn, Rocks, WriteBatch,
-        },
+        blockstore_db::{IteratorDirection, IteratorMode, LedgerColumn, Rocks, WriteBatch},
         blockstore_meta::*,
         blockstore_options::{
             BLOCKSTORE_DIRECTORY_ROCKS_LEVEL, BlockstoreOptions, LedgerColumnOptions,
@@ -99,7 +97,6 @@ use {
     tar,
     tempfile::{Builder, TempDir},
     thiserror::Error,
-    wincode::config::DefaultConfig,
 };
 
 pub mod blockstore_purge;
@@ -1018,11 +1015,9 @@ impl Blockstore {
 
     /// Returns the [`SlotMetaRepair`] of the specified slot.
     pub fn meta_repair(&self, slot: Slot) -> Result<Option<SlotMetaRepair>> {
-        self.meta_cf
-            .get_slice(slot)?
-            .as_deref()
-            .map(|bytes| Ok(wincode::deserialize::<SlotMetaRepair>(bytes)?))
-            .transpose()
+        self.meta_cf.get_with(slot, |bytes| {
+            Ok(wincode::deserialize::<SlotMetaRepair>(bytes)?)
+        })
     }
 
     /// Returns the SlotMeta of the specified slot from the specified location
@@ -1272,14 +1267,10 @@ impl Blockstore {
         slot: Slot,
         location: BlockLocation,
     ) -> Result<Option<Hash>> {
-        let Some(double_merkle_meta_bytes) =
-            self.double_merkle_meta_cf.get_slice((slot, location))?
-        else {
-            return Ok(None);
-        };
-
-        let dmr: Hash = wincode::deserialize(&double_merkle_meta_bytes[0..HASH_BYTES])?;
-        Ok(Some(dmr))
+        self.double_merkle_meta_cf
+            .get_with((slot, location), |bytes| {
+                Ok(wincode::deserialize(&bytes[..HASH_BYTES])?)
+            })
     }
 
     /// Returns the parent metadata carried by SlotMeta for the specified slot and location.
@@ -3994,14 +3985,6 @@ impl Blockstore {
         self.index_cf.get(slot)
     }
 
-    /// Get a DB pinned reference to the [`Index`] via [`IndexRef`].
-    fn get_index_ref(
-        &self,
-        slot: Slot,
-    ) -> Result<Option<DBPinnedT<'_, DefaultConfig, IndexRef<'_>>>> {
-        self.index_cf.get_pinned_t(slot)
-    }
-
     fn get_index_from_location(
         &self,
         slot: Slot,
@@ -4065,39 +4048,39 @@ impl Blockstore {
 
         let max_missing = max_missing.min((end_index - start_index) as usize);
 
-        let index = match self.get_index_ref(slot) {
-            Ok(Some(index)) => index,
-            Ok(None) => return (start_index..end_index).take(max_missing).collect(),
+        match self.index_cf.get_with(slot, |bytes| {
+            let index: IndexRef<'_> = wincode::deserialize(bytes)?;
+            let index = index.data();
+            if index.num_shreds() == 0 {
+                return Ok((start_index..end_index).take(max_missing).collect());
+            }
+
+            let mut missing_indexes = Vec::with_capacity(max_missing);
+            let mut prev_index = start_index;
+            for current_index in index.range(start_index..end_index) {
+                let num_to_take = max_missing - missing_indexes.len();
+                missing_indexes.extend((prev_index..current_index).take(num_to_take));
+
+                if missing_indexes.len() == max_missing {
+                    break;
+                }
+
+                prev_index = current_index + 1;
+            }
+
+            if missing_indexes.len() < max_missing {
+                let num_to_take = max_missing - missing_indexes.len();
+                missing_indexes.extend((prev_index..end_index).take(num_to_take));
+            }
+            Ok(missing_indexes)
+        }) {
+            Ok(Some(missing_indexes)) => missing_indexes,
+            Ok(None) => (start_index..end_index).take(max_missing).collect(),
             Err(err) => {
                 warn!("failed to read index for slot {slot}: {err}");
-                return vec![];
+                vec![]
             }
-        };
-        let index = index.data();
-
-        if index.num_shreds() == 0 {
-            return (start_index..end_index).take(max_missing).collect();
         }
-
-        let mut missing_indexes = Vec::with_capacity(max_missing);
-        let mut prev_index = start_index;
-        for current_index in index.range(start_index..end_index) {
-            let num_to_take = max_missing - missing_indexes.len();
-            missing_indexes.extend((prev_index..current_index).take(num_to_take));
-
-            if missing_indexes.len() == max_missing {
-                break;
-            }
-
-            prev_index = current_index + 1;
-        }
-
-        if missing_indexes.len() < max_missing {
-            let num_to_take = max_missing - missing_indexes.len();
-            missing_indexes.extend((prev_index..end_index).take(num_to_take));
-        }
-
-        missing_indexes
     }
 
     fn get_block_time(&self, slot: Slot) -> Result<Option<UnixTimestamp>> {
