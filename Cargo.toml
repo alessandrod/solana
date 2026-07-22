@@ -629,5 +629,5 @@ debug = 2
 # for details, see https://github.com/anza-xyz/crossbeam/commit/fd279d707025f0e60951e429bf778b4813d1b6bf
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "fd279d707025f0e60951e429bf778b4813d1b6bf" }
 
-librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "5052db128eafdc8b2c6e96a2e8c9d45e485679d4" }
-rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "5052db128eafdc8b2c6e96a2e8c9d45e485679d4" }
+librocksdb-sys = { git = "https://github.com/alessandrod/rust-rocksdb", rev = "7771912fe40af3febbb5d68cc1d9c0108dab64a5" }
+rocksdb = { git = "https://github.com/alessandrod/rust-rocksdb", rev = "7771912fe40af3febbb5d68cc1d9c0108dab64a5" }
