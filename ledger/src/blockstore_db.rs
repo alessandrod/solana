@@ -1,4 +1,4 @@
-pub use rocksdb::Direction as IteratorDirection;
+pub use rocksdb::{DBPinnableSlice, Direction as IteratorDirection};
 use {
     crate::{
         blockstore::{
@@ -20,7 +20,7 @@ use {
     prost::Message,
     rocksdb::{
         self, ColumnFamily, ColumnFamilyDescriptor, CompactionDecision, DB, DBCompressionType,
-        DBIterator, DBPinnableSlice, IteratorMode as RocksIteratorMode, LiveFile, Options,
+        DBIterator, IteratorMode as RocksIteratorMode, LiveFile, Options,
         WriteBatch as RWriteBatch,
         compaction_filter::CompactionFilter,
         compaction_filter_factory::{CompactionFilterContext, CompactionFilterFactory},
@@ -355,6 +355,19 @@ impl Rocks {
         Ok(opt)
     }
 
+    pub(crate) fn new_pinnable_slice(&self) -> DBPinnableSlice<'_> {
+        self.db.new_pinnable_slice()
+    }
+
+    fn get_pinned_cf_into(
+        &self,
+        cf: &ColumnFamily,
+        key: impl AsRef<[u8]>,
+        value: &mut DBPinnableSlice<'_>,
+    ) -> Result<bool> {
+        Ok(self.db.get_pinned_cf_into(cf, key, value)?)
+    }
+
     fn put_cf<K: AsRef<[u8]>>(&self, cf: &ColumnFamily, key: K, value: &[u8]) -> Result<()> {
         self.db.put_cf(cf, key, value)?;
         Ok(())
@@ -663,6 +676,26 @@ where
         result
     }
 
+    pub fn get_slice_into(&self, index: C::Index, value: &mut DBPinnableSlice<'_>) -> Result<bool> {
+        let is_perf_enabled = maybe_enable_rocksdb_perf(
+            self.column_options.rocks_perf_sample_interval,
+            &self.read_perf_status,
+        );
+
+        let key = <C as Column>::key(&index);
+        let result = self.backend.get_pinned_cf_into(self.handle(), key, value);
+
+        if let Some(op_start_instant) = is_perf_enabled {
+            report_rocksdb_read_perf(
+                C::NAME,
+                PERF_METRIC_OP_NAME_GET,
+                &op_start_instant.elapsed(),
+                &self.column_options,
+            );
+        }
+        result
+    }
+
     #[inline]
     pub fn get_pinned_t<'a, T>(
         &'a self,
@@ -890,6 +923,19 @@ where
     pub fn get(&self, index: C::Index) -> Result<Option<C::Type>> {
         let key = <C as Column>::key(&index);
         self.get_raw(key)
+    }
+
+    pub(crate) fn get_with_pinnable_slice(
+        &self,
+        index: C::Index,
+        pinnable_slice: &mut DBPinnableSlice<'_>,
+    ) -> Result<Option<C::Type>> {
+        if !self.get_slice_into(index, pinnable_slice)? {
+            return Ok(None);
+        }
+        let result = C::deserialize(pinnable_slice.as_ref()).map(Some);
+        pinnable_slice.reset();
+        result
     }
 
     pub fn get_raw<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<C::Type>> {
