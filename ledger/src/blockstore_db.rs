@@ -359,11 +359,11 @@ impl Rocks {
         self.db.new_pinnable_slice()
     }
 
-    fn get_pinned_cf_into(
-        &self,
+    fn get_pinned_cf_into<'db>(
+        &'db self,
         cf: &ColumnFamily,
         key: impl AsRef<[u8]>,
-        value: &mut DBPinnableSlice<'_>,
+        value: &mut DBPinnableSlice<'db>,
     ) -> Result<bool> {
         Ok(self.db.get_pinned_cf_into(cf, key, value)?)
     }
@@ -676,7 +676,11 @@ where
         result
     }
 
-    pub fn get_slice_into(&self, index: C::Index, value: &mut DBPinnableSlice<'_>) -> Result<bool> {
+    pub fn get_slice_into<'db>(
+        &'db self,
+        index: C::Index,
+        value: &mut DBPinnableSlice<'db>,
+    ) -> Result<bool> {
         let is_perf_enabled = maybe_enable_rocksdb_perf(
             self.column_options.rocks_perf_sample_interval,
             &self.read_perf_status,
@@ -925,10 +929,10 @@ where
         self.get_raw(key)
     }
 
-    pub(crate) fn get_with_pinnable_slice(
-        &self,
+    pub(crate) fn get_with_pinnable_slice<'db>(
+        &'db self,
         index: C::Index,
-        pinnable_slice: &mut DBPinnableSlice<'_>,
+        pinnable_slice: &mut DBPinnableSlice<'db>,
     ) -> Result<Option<C::Type>> {
         if !self.get_slice_into(index, pinnable_slice)? {
             return Ok(None);
