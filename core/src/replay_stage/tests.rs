@@ -105,6 +105,7 @@ impl ProcessActiveBanksContext {
             .thread_name(|i| format!("solReplayTest{i:02}"))
             .build()
             .expect("new rayon threadpool");
+        let replay_verification_worker_pool = ReplayVerificationWorkerPool::new(1);
         Self {
             bank_forks,
             blockstore,
@@ -122,6 +123,7 @@ impl ProcessActiveBanksContext {
             log_messages_bytes_limit: None,
             replay_mode: ForkReplayMode::Serial,
             replay_tx_thread_pool,
+            replay_verification_worker_pool,
             prioritization_fee_cache: None,
             migration_status,
             replay_trace: None,
@@ -1094,7 +1096,7 @@ fn test_complete_replay_verification_recycles_async_verification() {
     }
     let replay_progress = RwLock::new(ConfirmationProgress::new_with_async_verification(
         Hash::new_unique(),
-        Some(AsyncVerificationProgress::new()),
+        Some(AsyncVerificationProgress::new(1)),
     ));
     let mut async_verification_freelist = Vec::new();
 
@@ -1141,7 +1143,7 @@ fn test_complete_bank_replay_sends_bank_complete() {
         None,
         0,
         0,
-        Some(AsyncVerificationProgress::new()),
+        Some(AsyncVerificationProgress::new(1)),
     );
     let mut async_verification_freelist = Vec::new();
 
@@ -6265,12 +6267,14 @@ fn test_initialize_progress_and_fork_choice_with_duplicates() {
         .thread_name(|i| format!("solReplayTx{i:02}"))
         .build()
         .expect("new rayon threadpool");
+    let replay_verification_worker_pool = ReplayVerificationWorkerPool::new(1);
 
     process_bank_0(
         &bank0,
         shred_version,
         &blockstore,
         &replay_tx_thread_pool,
+        &replay_verification_worker_pool,
         &ProcessOptions::default(),
         None,
         None,
@@ -6293,6 +6297,7 @@ fn test_initialize_progress_and_fork_choice_with_duplicates() {
         &bank1,
         shred_version,
         &replay_tx_thread_pool,
+        &replay_verification_worker_pool,
         &ProcessOptions::default(),
         &mut ConfirmationProgress::new(bank0.last_blockhash()),
         None,

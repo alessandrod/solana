@@ -64,7 +64,7 @@ use {
         blockstore_processor::{
             self, AsyncVerificationProgress, BlockstoreProcessorError, ChainedBlockIdCheck,
             ConfirmationProgress, ExecuteBatchesInternalMetrics, ReplaySlotStats,
-            check_chained_block_id,
+            ReplayVerificationWorkerPool, check_chained_block_id,
         },
         entry_notifier_service::EntryNotifierSender,
         leader_schedule_cache::LeaderScheduleCache,
@@ -265,6 +265,7 @@ struct ProcessActiveBanksContext {
     log_messages_bytes_limit: Option<usize>,
     replay_mode: ForkReplayMode,
     replay_tx_thread_pool: ThreadPool,
+    replay_verification_worker_pool: ReplayVerificationWorkerPool,
     prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
     migration_status: Arc<MigrationStatus>,
     replay_trace: Option<EventsProducer>,
@@ -910,6 +911,8 @@ impl ReplayStage {
                 .thread_name(|i| format!("solReplayTx{i:02}"))
                 .build()
                 .expect("new rayon threadpool");
+            let replay_verification_worker_pool =
+                ReplayVerificationWorkerPool::new(replay_transactions_threads.get());
 
             let process_active_banks_context = ProcessActiveBanksContext {
                 bank_forks: bank_forks.clone(),
@@ -928,6 +931,7 @@ impl ReplayStage {
                 log_messages_bytes_limit,
                 replay_mode,
                 replay_tx_thread_pool,
+                replay_verification_worker_pool,
                 prioritization_fee_cache: prioritization_fee_cache.clone(),
                 migration_status: migration_status.clone(),
                 replay_trace: match EventsProducer::join() {
@@ -3020,6 +3024,7 @@ impl ReplayStage {
             bank,
             my_shred_version,
             &process_active_banks_context.replay_tx_thread_pool,
+            &process_active_banks_context.replay_verification_worker_pool,
             &mut w_replay_stats,
             &mut w_replay_progress,
             false,
