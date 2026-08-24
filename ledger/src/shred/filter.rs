@@ -9,7 +9,6 @@ use {
     },
     crate::blockstore,
     agave_feature_set as feature_set,
-    crossbeam_channel::Sender,
     solana_clock::Slot,
     solana_epoch_schedule::EpochSchedule,
     solana_perf::packet::BytesPacket,
@@ -189,6 +188,11 @@ pub struct ShredFilterContext {
 }
 
 impl ShredFilterContext {
+    /// First slot subject to SIMD-0504 validation, if activated in the root bank.
+    pub fn stricter_shred_validation_from(&self) -> Option<Slot> {
+        self.stricter_shred_validation_from
+    }
+
     pub fn new(root_bank: Arc<Bank>, shred_version: u16) -> Self {
         Self::new_with_turbine_mode(root_bank, shred_version, None)
     }
@@ -536,8 +540,6 @@ fn check_last_data_shred_index(index: u32) -> bool {
 
 /// Holds the context to perform filtering on shred recovery
 pub struct ShredRecoveryContext {
-    /// Sender to retransmit the recovered shreds
-    retransmit_sender: Sender<Vec<Payload>>,
     /// Used for filtering recovered shreds
     shred_filter_ctx: ShredFilterContext,
     /// Scratch space for the parity check of erasure batches, reused across
@@ -546,14 +548,9 @@ pub struct ShredRecoveryContext {
 }
 
 impl ShredRecoveryContext {
-    pub fn new(
-        retransmit_sender: Sender<Vec<Payload>>,
-        root_bank: Arc<Bank>,
-        shred_version: u16,
-    ) -> Self {
+    pub fn new(root_bank: Arc<Bank>, shred_version: u16) -> Self {
         let shred_filter_ctx = ShredFilterContext::new(root_bank, shred_version);
         Self {
-            retransmit_sender,
             shred_filter_ctx,
             parity_buffer: Vec::new(),
         }
@@ -575,7 +572,7 @@ impl ShredRecoveryContext {
 
     /// Returns the first slot for which SIMD-0504 `stricter_shred_validation`
     /// is effective.
-    pub(crate) fn stricter_shred_validation_from(&self) -> Option<Slot> {
+    pub fn stricter_shred_validation_from(&self) -> Option<Slot> {
         self.shred_filter_ctx.stricter_shred_validation_from
     }
 
@@ -678,13 +675,6 @@ impl ShredRecoveryContext {
         invalid_shreds_found
     }
 
-    /// Send recovered shreds for retransmit
-    pub fn try_retransmit_shreds(&self, recovered_shreds: Vec<Payload>) {
-        if !recovered_shreds.is_empty() {
-            let _ = self.retransmit_sender.try_send(recovered_shreds);
-        }
-    }
-
     /// Apply filtering rules to recovered shreds.
     pub fn should_discard_shred(&mut self, shred: &Shred) -> bool {
         self.shred_filter_ctx.should_discard_shred(shred.payload())
@@ -706,7 +696,6 @@ mod tests {
             shred::{MAX_CODE_SHREDS_PER_SLOT, tests::*},
         },
         assert_matches::assert_matches,
-        crossbeam_channel::bounded,
         itertools::Itertools,
         solana_clock::DEFAULT_NS_PER_TICK_400_MS,
         solana_keypair::Keypair,
@@ -952,9 +941,7 @@ mod tests {
         // Feed recovery only coding shreds. Without the custom limit below, this
         // is enough parity to recover the missing data shreds.
         let max_code_shreds_per_slot = coding_shreds[0].index();
-        let (dummy_retransmit_sender, _) = bounded(0);
-        let mut shred_recovery_context =
-            ShredRecoveryContext::new(dummy_retransmit_sender, new_test_bank(0), shred_version);
+        let mut shred_recovery_context = ShredRecoveryContext::new(new_test_bank(0), shred_version);
         shred_recovery_context
             .shred_filter_ctx
             .set_shred_limits_for_tests(ShredLimits::new(
@@ -999,7 +986,6 @@ mod tests {
                     .get_last_slot_in_epoch(root_epoch)
                 + 1
         );
-        let (stub_retransmit_sender, _) = bounded(0);
 
         let mut rebuild_mixed_signatures = |slot: Slot| {
             let data_size = 1200 * 5;
@@ -1022,11 +1008,8 @@ mod tests {
             subset[DATA_SHREDS_PER_FEC_BLOCK - 1]
                 .set_signature(Keypair::new().sign_message(merkle_root.as_ref()));
 
-            let mut shred_recovery_context = ShredRecoveryContext::new(
-                stub_retransmit_sender.clone(),
-                root_bank.clone(),
-                shred_version,
-            );
+            let mut shred_recovery_context =
+                ShredRecoveryContext::new(root_bank.clone(), shred_version);
             (
                 shred_recovery_context.is_stricter_shred_validation_active(slot),
                 shred_recovery_context.rebuild_erasure_batch(subset),

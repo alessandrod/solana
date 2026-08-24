@@ -1,6 +1,5 @@
 #![allow(clippy::arithmetic_side_effects)]
 use {
-    crossbeam_channel::bounded,
     solana_clock::Slot,
     solana_entry::entry::Entry,
     solana_epoch_schedule::{EpochSchedule, MINIMUM_SLOTS_PER_EPOCH},
@@ -42,9 +41,7 @@ fn new_shred_recovery_context(shreds: &[Shred]) -> ShredRecoveryContext {
         SlotLeader::default(),
         warp_slot,
     ));
-    let (dummy_retransmit_sender, _) = bounded(0);
     ShredRecoveryContext::new(
-        dummy_retransmit_sender,
         root_bank,
         shreds.first().map(Shred::version).unwrap_or_default(),
     )
