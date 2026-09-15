@@ -22,8 +22,10 @@ use {
     solana_clock::{DEFAULT_HASHES_PER_TICK_400_MS, DEFAULT_TICKS_PER_SLOT, Slot},
     solana_epoch_schedule::EpochSchedule,
     solana_ledger::{
-        blockstore::{Blockstore, BlockstoreInsertionMetrics, PurgeType},
+        blockstore::{Blockstore, BlockstoreInsertionMetrics, PurgeType, RecoveredShredBatch},
+        blockstore_meta::BlockLocation,
         blockstore_processor::verify_ticks,
+        events::IngestPublishers,
         shred::{
             CODING_SHREDS_PER_FEC_BLOCK, DATA_SHREDS_PER_FEC_BLOCK, Shred,
             filter::{ShredFilterContext, ShredRecoveryContext},
@@ -168,16 +170,49 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
     let mut metrics = BlockstoreInsertionMetrics::default();
     // Blockstore stores duplicate proofs at insert time.
     let handle_duplicate = |_| {};
-    let shreds_iter = parsed
-        .iter()
-        .map(|shred| (Cow::Borrowed(shred), /*is_repaired:*/ false));
-    let _ = blockstore.insert_shreds_handle_duplicate(
-        shreds_iter,
-        false, // is_trusted: keep dedup + integrity checks
-        &mut recovery,
-        &handle_duplicate,
-        &mut metrics,
-    );
+    {
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
+        let mut write_batch = blockstore.get_write_batch();
+        let shreds_iter = parsed.iter().map(|shred| {
+            (
+                Cow::Borrowed(shred),
+                /*is_repaired:*/ false,
+                BlockLocation::Original,
+                /*precomputed_merkle_root:*/ None,
+            )
+        });
+        if let Ok((_, tasks)) = blockstore.insert_shreds_at_location_prepare_recovery(
+            shreds_iter,
+            false, // is_trusted: keep dedup + integrity checks
+            &mut pinnable_slice,
+            &mut write_batch,
+            &handle_duplicate,
+            &mut IngestPublishers::default(),
+            &mut metrics,
+        ) {
+            // Finish recovery synchronously before inspecting the blockstore below.
+            let mut recovered_batches: Vec<_> = tasks
+                .into_iter()
+                .filter_map(|task| {
+                    let mut batch = RecoveredShredBatch::new(task.erasure_set());
+                    blockstore
+                        .recover_shreds_from_task(task, &mut recovery, &mut batch)
+                        .then_some(batch)
+                })
+                .collect();
+            if !recovered_batches.is_empty() {
+                let _ = blockstore.insert_recovered_shreds(
+                    &mut recovered_batches,
+                    &recovery,
+                    &mut pinnable_slice,
+                    &mut write_batch,
+                    &handle_duplicate,
+                    &mut IngestPublishers::default(),
+                    &mut metrics,
+                );
+            }
+        }
+    }
 
     let mut slots: Vec<Slot> = parsed.iter().map(Shred::slot).collect();
     slots.sort_unstable();
