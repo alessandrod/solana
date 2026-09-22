@@ -331,10 +331,11 @@ pub struct InsertResults {
 enum ShredRecoveryMode<'a> {
     /// Insert shreds without preparing or inserting recovery work.
     Disabled,
-    /// Return recovery tasks for FEC sets made recoverable by this insertion.
-    CollectTasks,
-    /// Insert previously reconstructed shreds without scheduling more recovery.
-    InsertRecovered(&'a mut [RecoveredShredBatch]),
+    /// Insert reconstructed shreds and collect recovery tasks for incoming shreds.
+    Enabled {
+        batches: &'a mut [RecoveredShredBatch],
+        context: &'a mut ShredRecoveryContext,
+    },
 }
 
 /// Inputs for recovering one FEC set, captured from the insertion working set.
@@ -403,7 +404,7 @@ pub struct VersionedConfirmedBlockWithComponents {
 ///
 /// Services such as the `WindowService` for a TVU, and `ReplayStage` for a TPU, piece together
 /// these sets by inserting shreds via direct or indirect calls to
-/// [`Blockstore::insert_shreds_at_location_prepare_recovery()`].
+/// [`Blockstore::insert_shreds_with_recovered()`].
 ///
 /// `solana_core::completed_data_sets_service::CompletedDataSetsService` is the main receiver of
 /// `CompletedDataSetInfo`.
@@ -590,7 +591,7 @@ fn fec_set_actions(
 ) -> FecSetActions {
     let Range { start, end } = erasure_set.data_shred_indices();
     let num_data = index.data().count_range(u64::from(start)..u64::from(end));
-    // Without an erasure meta the set is data-only, see `try_shred_recovery`.
+    // Without an erasure meta the set is data-only, see `check_fec_sets`.
     let num_coding = erasure_meta.map_or(0, |erasure_meta| {
         index
             .coding()
@@ -1950,93 +1951,47 @@ impl Blockstore {
         metrics.insert_shreds_elapsed_us += start.as_us();
     }
 
-    /// Attempt shred recovery for erasure metas
-    /// Recovery rules:
-    /// 1. Only try recovery around indexes for which new data or coding shreds are received
-    /// 2. For new data shreds, check if an erasure set exists. If not, don't try recovery
-    /// 3. Before trying recovery, check if enough number of shreds have been received
-    ///    3a. Enough number of shreds = (#data + #coding shreds) >= erasure.num_data
-    /// 4. Only perform recovery in the Original column
-    ///
-    /// Additionally, erasure sets which have enough shreds to be rebuilt for
-    /// the first time in this batch are rebuilt and checked against the
-    /// SIMD-0504 per-FEC-set rules. Once SIMD-0504 is active for the slot, a
-    /// failed check or rebuild marks the slot dead.
-    ///
-    /// Returns (recovered_shreds, recovered_data_shreds, slots_failing_checks)
-    fn try_shred_recovery(
+    /// Checks newly rebuildable Original FEC sets before committing or signaling
+    /// completion. Validation must run even if asynchronous recovery is dropped.
+    fn check_fec_sets(
         &self,
-        erasure_metas: &BTreeMap<ErasureSetId, WorkingEntry<ErasureMeta>>,
-        index_working_set: &HashMap<(BlockLocation, u64), IndexMetaWorkingSetEntry>,
-        prev_inserted_shreds: &HashMap<(BlockLocation, ShredId), Cow<'_, Shred>>,
-        shred_recovery_ctx: &mut ShredRecoveryContext,
+        tracker: &ShredInsertionTracker,
+        context: &mut ShredRecoveryContext,
         metrics: &mut BlockstoreInsertionMetrics,
-    ) -> (
-        /* recovered_shreds */ Vec<Payload>,
-        /* recovered_data_shreds */ Vec<Shred>,
-        /* slots_failing_checks */ HashSet<Slot>,
-    ) {
-        // Recovered shreds are inserted only after this function returns, so
-        // these are the shreds received in this batch.
-        // The capacity is a guess at the number of erasure sets in a batch. The
-        // batch size depends on how shred sigverify batches its output, so
-        // revisit this when that changes.
+    ) -> HashSet<Slot> {
         let mut num_inserted_shreds = HashMap::with_capacity(64);
-        for ((location, _), shred) in prev_inserted_shreds {
+        for ((location, _), shred) in &tracker.just_inserted_shreds {
             if matches!(location, BlockLocation::Original) {
                 *num_inserted_shreds.entry(shred.erasure_set()).or_default() += 1;
             }
         }
-        // `erasure_metas` covers every erasure set touched by this batch that
-        // has at least one coding shred, either in this batch or already in
-        // blockstore. Any other erasure set touched by this batch has only
-        // data shreds, so nothing in it can be recovered. Once all its data
-        // shreds are present, it is still rebuilt (re-encoding the coding
-        // shreds) in order to check it.
         let data_only_sets = num_inserted_shreds
             .keys()
-            .filter(|erasure_set| !erasure_metas.contains_key(erasure_set))
+            .filter(|erasure_set| !tracker.erasure_metas.contains_key(erasure_set))
             .map(|erasure_set| (*erasure_set, None));
-        let erasure_sets_to_rebuild = erasure_metas
+        let erasure_sets_to_check = tracker
+            .erasure_metas
             .iter()
             .map(|(erasure_set, erasure_meta)| (*erasure_set, Some(erasure_meta.as_ref())))
             .chain(data_only_sets)
             .filter_map(|(erasure_set, erasure_meta)| {
-                let index_meta_entry =
-                    index_working_set.get(&(BlockLocation::Original, erasure_set.slot()))?;
-                let index = &index_meta_entry.index;
+                let index = &tracker
+                    .index_working_set
+                    .get(&(BlockLocation::Original, erasure_set.slot()))?
+                    .index;
                 let num_inserted = num_inserted_shreds.get(&erasure_set).copied().unwrap_or(0);
-                let actions = fec_set_actions(index, erasure_set, erasure_meta, num_inserted);
-                (actions.recover_missing_data_shreds || actions.run_fec_checks).then_some((
-                    erasure_set,
-                    erasure_meta,
-                    index,
-                    actions,
-                ))
-            })
-            .collect_vec();
-
-        let num_to_recover = erasure_sets_to_rebuild
-            .iter()
-            .filter(|(_, _, _, actions)| actions.recover_missing_data_shreds)
-            .count();
-        // At least DATA_SHREDS_PER_FEC_BLOCK shreds are received, so at most as
-        // many are recovered.
-        let max_recovered_shreds = num_to_recover * DATA_SHREDS_PER_FEC_BLOCK;
-        let mut recovered_shreds = Vec::with_capacity(max_recovered_shreds);
-        let mut recovered_data_shreds = Vec::with_capacity(max_recovered_shreds);
+                fec_set_actions(index, erasure_set, erasure_meta, num_inserted)
+                    .run_fec_checks
+                    .then_some((erasure_set, erasure_meta, index))
+            });
         let mut slots_failing_checks = HashSet::new();
-        for (erasure_set, erasure_meta, index, actions) in erasure_sets_to_rebuild {
-            let FecSetActions {
-                recover_missing_data_shreds: should_recover,
-                run_fec_checks: should_check,
-            } = actions;
+        for (erasure_set, erasure_meta, index) in erasure_sets_to_check {
             let batch = match self.rebuild_erasure_batch(
                 index,
                 erasure_set,
                 erasure_meta,
-                prev_inserted_shreds,
-                shred_recovery_ctx,
+                &tracker.just_inserted_shreds,
+                context,
             ) {
                 Ok(batch) => batch,
                 Err(err) => {
@@ -2045,63 +2000,39 @@ impl Blockstore {
                         erasure_set.slot(),
                         erasure_set.fec_set_index(),
                     );
-                    // The check is not retried, so a failed rebuild fails the
-                    // SIMD-0504 family 2 checks for the whole slot.
-                    if should_check {
-                        metrics.num_fec_set_checks_failed += 1;
-                        metrics.num_fec_set_checks_rebuild_failed += 1;
-                        if shred_recovery_ctx
-                            .is_stricter_shred_validation_active(erasure_set.slot())
-                        {
-                            slots_failing_checks.insert(erasure_set.slot());
-                        }
+                    metrics.num_fec_set_checks_failed += 1;
+                    metrics.num_fec_set_checks_rebuild_failed += 1;
+                    if context.is_stricter_shred_validation_active(erasure_set.slot()) {
+                        slots_failing_checks.insert(erasure_set.slot());
                     }
                     continue;
                 }
             };
-            let fec_set_check = should_check.then(|| batch.check_fec_set());
-            let recovered = shred_recovery_ctx.check_recovered_shreds(batch);
-            let invalid_shreds_found = if should_recover {
-                ShredRecoveryContext::collect_recovered_shreds(
-                    recovered,
-                    &mut recovered_shreds,
-                    &mut recovered_data_shreds,
-                )
+            let fec_set_check = batch.check_fec_set();
+            let invalid_shreds_found = context
+                .check_recovered_shreds(batch)
+                .fold(false, |found, shred| found | shred.is_err());
+            let fec_set_check = fec_set_check.and(if invalid_shreds_found {
+                Err(FecSetViolation::InvalidReconstructedShred)
             } else {
-                // TODO: Retransmit these too. All data shreds are present, so
-                // the reconstructed shreds are only coding shreds, which the
-                // node may not have received and so has not retransmitted.
-                recovered.fold(false, |found, shred| found | shred.is_err())
-            };
-            if let Some(fec_set_check) = fec_set_check {
-                let fec_set_check = fec_set_check.and(if invalid_shreds_found {
-                    Err(FecSetViolation::InvalidReconstructedShred)
-                } else {
-                    Ok(())
-                });
-                match fec_set_check {
-                    Ok(()) => metrics.num_fec_set_checks_passed += 1,
-                    Err(violation) => {
-                        debug!(
-                            "Erasure batch for slot {} fec set {} violates SIMD-0504: {violation}",
-                            erasure_set.slot(),
-                            erasure_set.fec_set_index(),
-                        );
-                        metrics.num_fec_set_checks_failed += 1;
-                        if shred_recovery_ctx
-                            .is_stricter_shred_validation_active(erasure_set.slot())
-                        {
-                            slots_failing_checks.insert(erasure_set.slot());
-                        }
+                Ok(())
+            });
+            match fec_set_check {
+                Ok(()) => metrics.num_fec_set_checks_passed += 1,
+                Err(violation) => {
+                    debug!(
+                        "Erasure batch for slot {} fec set {} violates SIMD-0504: {violation}",
+                        erasure_set.slot(),
+                        erasure_set.fec_set_index(),
+                    );
+                    metrics.num_fec_set_checks_failed += 1;
+                    if context.is_stricter_shred_validation_active(erasure_set.slot()) {
+                        slots_failing_checks.insert(erasure_set.slot());
                     }
                 }
             }
         }
-        (
-            recovered_shreds,
-            recovered_data_shreds,
-            slots_failing_checks,
-        )
+        slots_failing_checks
     }
 
     /// Builds recovery tasks for Original FEC sets made recoverable by this
@@ -2126,7 +2057,9 @@ impl Blockstore {
                 let working_index = &index_working_set
                     .get(&(BlockLocation::Original, erasure_set.slot()))?
                     .index;
-                if !erasure_meta.should_recover_shreds(working_index) {
+                if !fec_set_actions(working_index, *erasure_set, Some(erasure_meta), 0)
+                    .recover_missing_data_shreds
+                {
                     return None;
                 }
 
@@ -2565,17 +2498,57 @@ impl Blockstore {
         metrics: &mut BlockstoreInsertionMetrics,
     ) -> Result<InsertResults> {
         let shreds = shreds.into_iter();
-        let (collect_recovery_tasks, recovered_batches): (_, &mut [_]) = match recovery_mode {
-            ShredRecoveryMode::Disabled => (false, &mut []),
-            ShredRecoveryMode::CollectTasks => (true, &mut []),
-            ShredRecoveryMode::InsertRecovered(recovered_batches) => (false, recovered_batches),
+        let (collect_recovery_tasks, recovered_batches, mut shred_recovery_context): (
+            _,
+            &mut [_],
+            _,
+        ) = match recovery_mode {
+            ShredRecoveryMode::Disabled => (false, &mut [], None),
+            ShredRecoveryMode::Enabled { batches, context } => (true, batches, Some(context)),
         };
+        // Blockstore may have switched blocks since recovery started.
+        // Under the insertion lock, discard recovered batches whose Merkle root
+        // no longer matches blockstore before inserting them alongside incoming shreds.
+        for batch in recovered_batches.iter_mut() {
+            batch.validated_merkle_root_meta = None;
+            let current_meta =
+                self.merkle_root_meta_from_location(batch.erasure_set, BlockLocation::Original)?;
+            let recovered_root = batch
+                .data_shreds
+                .first()
+                .and_then(|shred| shred.merkle_root().ok());
+            let is_current = matches!(
+                (current_meta.and_then(|meta| meta.merkle_root()), recovered_root),
+                (Some(current), Some(recovered)) if current == recovered
+            );
+            if !is_current {
+                metrics.num_recovered += batch.data_shreds.len();
+                metrics.num_recovered_stale += batch.data_shreds.len();
+                batch.clear();
+                continue;
+            }
+            batch.validated_merkle_root_meta = current_meta;
+        }
+        if shreds.len() == 0
+            && recovered_batches
+                .iter()
+                .all(|batch| batch.data_shreds.is_empty())
+        {
+            return Ok(InsertResults {
+                completed_data_set_infos: Vec::new(),
+                duplicate_shreds: Vec::new(),
+                recovery_tasks: Vec::new(),
+            });
+        }
         let num_recovered = recovered_batches
             .iter()
             .map(|batch| batch.data_shreds.len())
             .sum::<usize>();
         let mut shred_insertion_tracker =
             ShredInsertionTracker::new(shreds.len() + num_recovered, write_batch, publishers);
+        shred_insertion_tracker.stricter_shred_validation_from = shred_recovery_context
+            .as_deref()
+            .and_then(ShredRecoveryContext::stricter_shred_validation_from);
 
         for batch in recovered_batches.iter() {
             if let Some(meta) = batch.validated_merkle_root_meta {
@@ -2601,6 +2574,16 @@ impl Blockstore {
                 is_trusted,
                 metrics,
             );
+        }
+        if let Some(context) = shred_recovery_context.as_deref_mut() {
+            let mut start = Measure::start("FEC set checks");
+            let slots_failing_checks =
+                self.check_fec_sets(&shred_insertion_tracker, context, metrics);
+            for slot in slots_failing_checks {
+                self.mark_slot_dead_if_not_full_before_batch(slot, &mut shred_insertion_tracker);
+            }
+            start.stop();
+            metrics.shred_recovery_elapsed_us += start.as_us();
         }
         // Handle chaining for the members of the slot_meta_working_set that
         // were inserted into, drop the others.
@@ -2645,6 +2628,25 @@ impl Blockstore {
             &newly_completed_slots_with_last_index,
             update_parent_signals,
         );
+
+        if let Some(context) = shred_recovery_context {
+            let capacity = recovered_batches
+                .iter()
+                .map(|batch| batch.retransmit_shreds.len())
+                .sum();
+            let mut retransmit_shreds = Vec::with_capacity(capacity);
+            retransmit_shreds.extend(
+                recovered_batches
+                    .iter_mut()
+                    .flat_map(|batch| batch.retransmit_shreds.drain(..)),
+            );
+            if !retransmit_shreds.is_empty() {
+                metrics.num_recovered_data_shreds += num_recovered;
+                metrics.num_recovered_coding_shreds += retransmit_shreds.len() - num_recovered;
+                metrics.num_recovered_retransmit_batches += 1;
+                context.try_retransmit_shreds(retransmit_shreds);
+            }
+        }
 
         metrics.index_meta_time_us += shred_insertion_tracker.index_meta_time_us;
 
@@ -2726,10 +2728,14 @@ impl Blockstore {
         })
     }
 
-    /// Inserts shreds and returns any FEC sets that became recoverable. The
-    /// returned tasks retain newly inserted shreds so recovery does not need
-    /// to reload the insertion metadata from blockstore.
-    pub fn insert_shreds_at_location_prepare_recovery<'a, 'db, F>(
+    /// Inserts incoming and recovered shreds in one transaction, then collects
+    /// recovery tasks for FEC sets touched by incoming shreds. Recovered batches
+    /// are revalidated under the insertion lock and retransmitted after commit.
+    /// Publishes ingestion starts and newly available FEC sets and original slots after
+    /// committing their data, while holding the insertion lock. Slot starts precede
+    /// completion events.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_shreds_with_recovered<'a, 'db, F>(
         &'db self,
         shreds: impl IntoIterator<
             Item = (
@@ -2740,7 +2746,8 @@ impl Blockstore {
             ),
             IntoIter: ExactSizeIterator,
         >,
-        is_trusted: bool,
+        recovered_batches: &mut [RecoveredShredBatch],
+        shred_recovery_context: &mut ShredRecoveryContext,
         pinnable_slice: &mut DBPinnableSlice<'db>,
         write_batch: &mut WriteBatch,
         handle_duplicate: &F,
@@ -2756,120 +2763,20 @@ impl Blockstore {
             recovery_tasks,
         } = self.do_insert_shreds(
             shreds,
-            is_trusted,
-            ShredRecoveryMode::CollectTasks,
+            false, // is_trusted
+            ShredRecoveryMode::Enabled {
+                batches: recovered_batches,
+                context: shred_recovery_context,
+            },
             pinnable_slice,
             write_batch,
             publishers,
             metrics,
         )?;
-
         for shred in duplicate_shreds {
             handle_duplicate(shred);
         }
-
         Ok((completed_data_set_infos, recovery_tasks))
-    }
-
-    /// Validates and inserts data shreds produced by erasure recovery without
-    /// recursively attempting recovery again. Recovered payloads are only
-    /// retransmitted after their FEC root is validated against current state
-    /// and the recovered-data write succeeds.
-    pub fn insert_recovered_shreds<'db, F>(
-        &'db self,
-        recovered_batches: &mut [RecoveredShredBatch],
-        shred_recovery_context: &ShredRecoveryContext,
-        pinnable_slice: &mut DBPinnableSlice<'db>,
-        write_batch: &mut WriteBatch,
-        handle_duplicate: &F,
-        publishers: &mut IngestPublishers,
-        metrics: &mut BlockstoreInsertionMetrics,
-    ) -> Result<Vec<CompletedDataSetInfo>>
-    where
-        F: Fn(PossibleDuplicateShred),
-    {
-        write_batch.clear();
-        let mut start = Measure::start("Blockstore lock");
-        let lock = self.insert_shreds_lock.lock().unwrap();
-        start.stop();
-        metrics.insert_lock_elapsed_us += start.as_us();
-
-        // Recovery is computed from committed state without holding the insert
-        // lock. A block switch may replace that state in the meantime, so
-        // validate once per recovered FEC set while serialized with switching.
-        let mut num_recovered = 0;
-        for batch in recovered_batches.iter_mut() {
-            batch.validated_merkle_root_meta = None;
-            let current_meta =
-                self.merkle_root_meta_from_location(batch.erasure_set, BlockLocation::Original)?;
-            let recovered_root = batch
-                .data_shreds
-                .first()
-                .and_then(|shred| shred.merkle_root().ok());
-            let is_current = matches!(
-                (current_meta.and_then(|meta| meta.merkle_root()), recovered_root),
-                (Some(current), Some(recovered)) if current == recovered
-            );
-            if !is_current {
-                metrics.num_recovered += batch.data_shreds.len();
-                metrics.num_recovered_stale += batch.data_shreds.len();
-                batch.retransmit_shreds.clear();
-                batch.data_shreds.clear();
-                continue;
-            }
-            num_recovered += batch.data_shreds.len();
-            batch.validated_merkle_root_meta = current_meta;
-        }
-        // Every reconstructed batch was made stale by a concurrent block switch.
-        if recovered_batches
-            .iter()
-            .all(|batch| batch.data_shreds.is_empty())
-        {
-            return Ok(Vec::new());
-        }
-        let result = self.do_insert_shreds_locked(
-            &lock,
-            Vec::new(),
-            false, // is_trusted
-            ShredRecoveryMode::InsertRecovered(recovered_batches),
-            pinnable_slice,
-            write_batch,
-            publishers,
-            metrics,
-        );
-        if result.is_ok() {
-            // Keep the insert lock through this nonblocking send so a block
-            // switch cannot make the validated payloads stale first.
-            let retransmit_capacity = recovered_batches
-                .iter()
-                .map(|batch| batch.retransmit_shreds.len())
-                .sum();
-            let mut retransmit_shreds = Vec::with_capacity(retransmit_capacity);
-            retransmit_shreds.extend(
-                recovered_batches
-                    .iter_mut()
-                    .flat_map(|batch| batch.retransmit_shreds.drain(..)),
-            );
-            if !retransmit_shreds.is_empty() {
-                metrics.num_recovered_data_shreds += num_recovered;
-                metrics.num_recovered_coding_shreds += retransmit_shreds.len() - num_recovered;
-                metrics.num_recovered_retransmit_batches += 1;
-            }
-            shred_recovery_context.try_retransmit_shreds(retransmit_shreds);
-        }
-        write_batch.clear();
-        drop(lock);
-        let InsertResults {
-            completed_data_set_infos,
-            duplicate_shreds,
-            ..
-        } = result?;
-
-        for shred in duplicate_shreds {
-            handle_duplicate(shred);
-        }
-
-        Ok(completed_data_set_infos)
     }
 
     pub fn add_new_shred_signal(&self, s: Sender<bool>) {

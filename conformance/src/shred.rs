@@ -181,9 +181,10 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
                 /*precomputed_merkle_root:*/ None,
             )
         });
-        if let Ok((_, tasks)) = blockstore.insert_shreds_at_location_prepare_recovery(
+        if let Ok((_, tasks)) = blockstore.insert_shreds_with_recovered(
             shreds_iter,
-            false, // is_trusted: keep dedup + integrity checks
+            &mut [],
+            &mut recovery,
             &mut pinnable_slice,
             &mut write_batch,
             &handle_duplicate,
@@ -201,9 +202,10 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
                 })
                 .collect();
             if !recovered_batches.is_empty() {
-                let _ = blockstore.insert_recovered_shreds(
+                let _ = blockstore.insert_shreds_with_recovered(
+                    std::iter::empty(),
                     &mut recovered_batches,
-                    &recovery,
+                    &mut recovery,
                     &mut pinnable_slice,
                     &mut write_batch,
                     &handle_duplicate,
