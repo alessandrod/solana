@@ -639,6 +639,7 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
     unfrozen_bank.set_block_id(Some(unfrozen_block_id));
     bank_forks.write().unwrap().insert(unfrozen_bank);
     ReplayStage::process_set_root_command(
+        &mut Publisher::stub(),
         SetRootCommand {
             new_root: Block {
                 slot: 2,
@@ -655,6 +656,7 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
 
     let block_id = bank_forks.read().unwrap().block_id(1).unwrap();
     ReplayStage::process_set_root_command(
+        &mut Publisher::stub(),
         SetRootCommand {
             new_root: Block { slot: 1, block_id },
         },
@@ -926,6 +928,7 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
     assert!(progress.get(&slot).unwrap().dead_reason.is_none());
 
     ReplayStage::process_replay_results(
+        &mut Publisher::stub(),
         &context,
         &mut progress,
         &mut Vec::new(),
@@ -1109,6 +1112,7 @@ fn test_cmr_mismatch_hard_dead() {
     };
 
     ReplayStage::process_replay_results(
+        &mut Publisher::stub(),
         &context,
         &mut progress,
         &mut Vec::new(),
@@ -1146,7 +1150,15 @@ fn test_clear_slots_clears_status_cache_for_removed_bank() {
     assert!(bank_forks.read().unwrap().get(1).is_none());
     assert!(bank1.get_signature_status(&transfer_signature).is_some());
 
-    ReplayStage::clear_slots([1], &bank_forks, &mut progress, &mut Vec::new(), None).unwrap();
+    ReplayStage::clear_slots(
+        &mut agave_event_system::publisher::Publisher::stub(),
+        [1],
+        &bank_forks,
+        &mut progress,
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
 
     assert!(bank1.get_signature_status(&transfer_signature).is_none());
 }
@@ -1181,6 +1193,7 @@ fn test_clear_slots_propagates_transaction_status_disconnect() {
     ] {
         assert_matches!(
             ReplayStage::clear_slots(
+                &mut Publisher::stub(),
                 [1],
                 &bank_forks,
                 &mut progress,
@@ -1253,6 +1266,7 @@ fn test_switch_bank_purges_cleared_descendants() {
     let mut pending_switch = None;
 
     ReplayStage::process_switch_bank_events(
+        &mut Publisher::stub(),
         &Pubkey::new_unique(),
         &latest_switch_request,
         &mut pending_switch,
@@ -1270,6 +1284,7 @@ fn test_switch_bank_purges_cleared_descendants() {
 
     blockstore.insert_shreds_for_bank(leader_bank.clone_without_scheduler());
     ReplayStage::process_switch_bank_events(
+        &mut Publisher::stub(),
         &Pubkey::new_unique(),
         &latest_switch_request,
         &mut pending_switch,
@@ -1321,6 +1336,7 @@ fn test_update_parent_restart() {
     let (entry_notification_sender, entry_notification_receiver) = bounded(1);
     let (transaction_status_sender, purge_response_thread) = transaction_history_purge_responder();
     handle_update_parent_interrupts(
+        &mut agave_event_system::publisher::Publisher::stub(),
         &Pubkey::new_unique(),
         &blockstore,
         &bank_forks,
@@ -1407,6 +1423,7 @@ fn test_headerless_update_parent(transaction_status_disconnected: bool) {
     };
     let result = ReplayStage::generate_new_bank_forks(
         NewBankForksContext {
+            slot_event_publisher: &mut Publisher::stub(),
             blockstore: &blockstore,
             bank_forks: &bank_forks,
             leader_schedule_cache: &leader_schedule_cache,
@@ -1479,6 +1496,7 @@ fn test_abandon_invalidates() {
     };
 
     ReplayStage::process_replay_results(
+        &mut Publisher::stub(),
         &context,
         &mut progress,
         &mut Vec::new(),
@@ -1526,6 +1544,7 @@ fn test_update_parent_interrupt_ignores_non_first_leader_window_slot() {
     sender.send(UpdateParentSignal { slot }).unwrap();
 
     handle_update_parent_interrupts(
+        &mut agave_event_system::publisher::Publisher::stub(),
         &Pubkey::new_unique(),
         &blockstore,
         &bank_forks,
@@ -1565,6 +1584,7 @@ fn test_update_parent_keeps_hard() {
     sender.send(UpdateParentSignal { slot }).unwrap();
 
     handle_update_parent_interrupts(
+        &mut agave_event_system::publisher::Publisher::stub(),
         &Pubkey::new_unique(),
         &blockstore,
         &bank_forks,
@@ -1708,6 +1728,7 @@ fn test_spurious_update_parent_boundary(replayed_shreds: u64, should_be_hard: bo
         Some(&expected_reason)
     );
     process_soft_dead_slots(
+        &mut agave_event_system::publisher::Publisher::stub(),
         &Pubkey::new_unique(),
         &blockstore,
         &bank_forks,
@@ -1789,6 +1810,7 @@ fn test_soft_dead_restarts() {
     progress.insert(slot, fork_progress);
     let (transaction_status_sender, purge_response_thread) = transaction_history_purge_responder();
     process_soft_dead_slots(
+        &mut agave_event_system::publisher::Publisher::stub(),
         &Pubkey::new_unique(),
         &blockstore,
         &bank_forks,
@@ -1829,6 +1851,7 @@ fn test_full_soft_dead_hardens() {
     fork_progress.mark_dead(DeadSlotReason::ReplayFailureBeforeUpdateParent);
     progress.insert(slot, fork_progress);
     process_soft_dead_slots(
+        &mut agave_event_system::publisher::Publisher::stub(),
         &Pubkey::new_unique(),
         &blockstore,
         &bank_forks,
@@ -1882,6 +1905,7 @@ fn test_replay_own_update_full() {
 
     ReplayStage::generate_new_bank_forks(
         NewBankForksContext {
+            slot_event_publisher: &mut Publisher::stub(),
             blockstore: &blockstore,
             bank_forks: &bank_forks,
             leader_schedule_cache: &leader_schedule_cache,

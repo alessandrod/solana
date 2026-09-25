@@ -107,7 +107,7 @@ fn test_scheduler_waited_by_drop_bank_service() {
         None, // snapshot_controller
         Some(root),
         &drop_bank_sender1,
-        |_| {},
+        |_, _| {},
     );
 
     // Receive pruned banks from the root change above
