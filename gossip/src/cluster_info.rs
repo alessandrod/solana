@@ -1990,7 +1990,7 @@ impl ClusterInfo {
         exit: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
         let thread_pool = ThreadPoolBuilder::new()
-            .num_threads(get_thread_count().min(1))
+            .num_threads(get_thread_count().min(8))
             .thread_name(|i| format!("solGossipCons{i:02}"))
             .build()
             .unwrap();
