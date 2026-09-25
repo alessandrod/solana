@@ -8984,6 +8984,7 @@ dependencies = [
 name = "solana-ledger"
 version = "5.0.0-alpha.1"
 dependencies = [
+ "agave-event-system",
  "agave-feature-set",
  "agave-logger",
  "agave-reserved-account-keys",
