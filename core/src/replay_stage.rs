@@ -4,6 +4,13 @@ use {
         block_creation_loop::ReplayHighestFrozen,
         consensus::progress_map::{ForkProgress, ProgressMap},
         cost_update_service::CostUpdate,
+        events::create_event_stream,
+        replay_stage::events::SlotEvent,
+    },
+    agave_event_system::{
+        EventSystem, StreamConfig,
+        event_metadata::{cached_thread_and_process_id, monotonic_timestamp_ns},
+        publisher::Publisher,
     },
     agave_jemalloc::jemalloc::Arena,
     agave_votor::{
@@ -76,6 +83,7 @@ use {
 };
 
 mod dead_slots;
+pub mod events;
 #[cfg(test)]
 pub(crate) mod tests;
 mod update_parent;
@@ -237,8 +245,9 @@ impl ProcessActiveBanksContext {
     }
 }
 
-/// Borrowed inputs that do not change while discovering new replay banks.
+/// Borrowed inputs for discovering new replay banks and publishing their events.
 struct NewBankForksContext<'a> {
+    slot_event_publisher: &'a mut Publisher<SlotEvent>,
     /// Ledger data and SlotMeta used to discover children of frozen banks.
     blockstore: &'a Blockstore,
     /// Fork graph where new banks are inserted after discovery.
@@ -408,10 +417,11 @@ impl ReplayStage {
     }
 
     pub fn new(
+        event_system: &EventSystem,
         config: ReplayStageConfig,
         senders: ReplaySenders,
         receivers: ReplayReceivers,
-    ) -> Result<Self, String> {
+    ) -> Self {
         let ReplayStageConfig {
             vote_account,
             authorized_voter_keypairs,
@@ -454,6 +464,16 @@ impl ReplayStage {
 
         trace!("replay stage");
 
+        let slot_event_factory = create_event_stream::<SlotEvent>(
+            event_system,
+            events::SLOT_EVENT_STREAM,
+            StreamConfig {
+                capacity: 1024,
+                publisher_slots: 1,
+                subscriber_slots: 8,
+            },
+        );
+
         // Start the replay stage loop
         let migration_status = bank_forks.read().unwrap().migration_status();
         let mut my_pubkey = cluster_info.id();
@@ -466,6 +486,9 @@ impl ReplayStage {
         *replay_highest_frozen.highest_frozen_slot.lock().unwrap() = highest_frozen_slot;
 
         let run_replay = move || {
+            let mut slot_event_publisher = slot_event_factory
+                .try_create_publisher()
+                .expect("fresh replay stream has one publisher slot");
             if let Some(arena) = replay_arena {
                 arena
                     .bind_current_thread_permanently()
@@ -530,6 +553,7 @@ impl ReplayStage {
 
                 if matches!(
                     Self::process_bank_forks_commands(
+                        &mut slot_event_publisher,
                         &bank_forks_controller_receiver,
                         &process_bank_forks_context,
                         &my_pubkey,
@@ -542,6 +566,7 @@ impl ReplayStage {
                 }
 
                 if let Err(err) = handle_update_parent_interrupts(
+                    &mut slot_event_publisher,
                     &my_pubkey,
                     &blockstore,
                     &bank_forks,
@@ -559,6 +584,7 @@ impl ReplayStage {
                     Measure::start("generate_new_bank_forks_time");
                 if let Err(err) = Self::generate_new_bank_forks(
                     NewBankForksContext {
+                        slot_event_publisher: &mut slot_event_publisher,
                         blockstore: &blockstore,
                         bank_forks: &bank_forks,
                         leader_schedule_cache: &leader_schedule_cache,
@@ -584,6 +610,7 @@ impl ReplayStage {
                     &my_pubkey,
                     &mut replay_timing,
                     &footer_certs_sender,
+                    &mut slot_event_publisher,
                 ) {
                     Ok(new_frozen_slots) => new_frozen_slots,
                     Err(err) => {
@@ -609,6 +636,7 @@ impl ReplayStage {
                 }
 
                 if let Err(err) = process_soft_dead_slots(
+                    &mut slot_event_publisher,
                     &my_pubkey,
                     &blockstore,
                     &bank_forks,
@@ -640,6 +668,7 @@ impl ReplayStage {
                     Self::has_active_leader_bank(&bank_forks, &poh_leader_state);
                 if !has_active_leader_bank
                     && let Err(err) = Self::process_switch_bank_events(
+                        &mut slot_event_publisher,
                         &my_pubkey,
                         &latest_switch_request,
                         &mut pending_switch,
@@ -673,7 +702,7 @@ impl ReplayStage {
                         recv(bank_forks_command_receiver) -> result => match result {
                             Err(_) => break,
                             Ok(command) => {
-                                Self::process_bank_forks_command(
+                                Self::process_bank_forks_command(&mut slot_event_publisher,
                                     command,
                                     &process_bank_forks_context,
                                     &mut progress,
@@ -703,7 +732,7 @@ impl ReplayStage {
             .spawn(run_replay)
             .unwrap();
 
-        Ok(Self { t_replay })
+        Self { t_replay }
     }
 
     fn alpenglow_handle_newly_frozen_banks(
@@ -781,6 +810,7 @@ impl ReplayStage {
     /// We only care about the latest switch event. When deferring while waiting for repair we store
     /// this in `pending_switch`
     fn process_switch_bank_events(
+        slot_event_publisher: &mut Publisher<SlotEvent>,
         my_pubkey: &Pubkey,
         latest_switch_request: &LatestSwitchRequest,
         pending_switch: &mut Option<SwitchBankEvent>,
@@ -907,6 +937,7 @@ impl ReplayStage {
 
         info!("{my_pubkey}: Clearing banks for switching: {slots_to_clear:?}");
         Self::clear_slots(
+            slot_event_publisher,
             slots_to_clear,
             bank_forks,
             progress,
@@ -946,6 +977,7 @@ impl ReplayStage {
     /// Clear the requested slots and their descendants from progress, bank forks, and shared
     /// caches. Requested slots are purged from shared caches even if their banks no longer exist.
     fn clear_slots(
+        slot_event_publisher: &mut Publisher<SlotEvent>,
         slots_to_clear: impl IntoIterator<Item = Slot>,
         bank_forks: &RwLock<BankForks>,
         progress: &mut ProgressMap,
@@ -999,6 +1031,18 @@ impl ReplayStage {
                 w_bank_forks.dump_slots(bank_slots_to_clear.iter(), false);
             (root_bank, slot_bank_ids_to_purge, removed_banks)
         };
+
+        if slot_event_publisher.is_enabled() {
+            for &(slot, _) in &slot_bank_ids_to_purge {
+                let (tid, pid) = cached_thread_and_process_id();
+                let _ = slot_event_publisher.publish(&SlotEvent::Removed {
+                    pid,
+                    tid,
+                    timestamp_ns: monotonic_timestamp_ns(),
+                    slot,
+                });
+            }
+        }
 
         // Mark these banks removed so that any ongoing RPC scans fail.
         // These have to be atomically marked together in the same batch, in order
@@ -1422,7 +1466,9 @@ impl ReplayStage {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_replay_results(
+        slot_event_publisher: &mut Publisher<SlotEvent>,
         process_active_banks_context: &ProcessActiveBanksContext,
         progress: &mut ProgressMap,
         async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
@@ -1450,6 +1496,7 @@ impl ReplayStage {
                         BlockComponentProcessorError::AbandonedBank(update_parent),
                     )) => {
                         handle_abandoned_bank(
+                            slot_event_publisher,
                             process_active_banks_context,
                             bank,
                             bank_slot,
@@ -1566,6 +1613,18 @@ impl ReplayStage {
                     bank.slot(),
                     r_replay_stats.batch_execute.totals
                 );
+                if slot_event_publisher.is_enabled() {
+                    let (tid, pid) = cached_thread_and_process_id();
+                    let _ = slot_event_publisher.publish(&SlotEvent::ExecutionComplete {
+                        pid,
+                        tid,
+                        timestamp_ns: monotonic_timestamp_ns(),
+                        slot: bank_slot,
+                        num_transactions: r_replay_progress.num_txs as u64,
+                        num_shreds: r_replay_progress.num_shreds,
+                    });
+                }
+
                 new_frozen_slots.push(bank.slot());
 
                 if let Some(transaction_status_sender) = process_active_banks_context
@@ -1675,6 +1734,7 @@ impl ReplayStage {
         my_pubkey: &Pubkey,
         replay_timing: &mut ReplayLoopTiming,
         finalization_cert_sender: &Sender<SmallVec<[Certificate; 2]>>,
+        slot_event_publisher: &mut Publisher<SlotEvent>,
     ) -> Result<Vec<Slot>, ReplayStageError> /* completed slots */ {
         let bank_replay_result_trackers = Self::prepare_active_banks_for_replay(
             process_active_banks_context,
@@ -1696,6 +1756,7 @@ impl ReplayStage {
 
         // Process replay results.
         Self::process_replay_results(
+            slot_event_publisher,
             process_active_banks_context,
             progress,
             async_verification_freelist,
@@ -1842,6 +1903,7 @@ impl ReplayStage {
 
     #[allow(clippy::too_many_arguments)]
     fn process_bank_forks_commands(
+        slot_event_publisher: &mut Publisher<SlotEvent>,
         bank_forks_controller_receiver: &BankForksCommandReceiver,
         context: &ProcessBankForksContext,
         my_pubkey: &Pubkey,
@@ -1849,12 +1911,19 @@ impl ReplayStage {
         async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
     ) -> Result<(), TryRecvError> {
         if let Some(command) = bank_forks_controller_receiver.take_set_root_command() {
-            Self::process_set_root_command(command, context, my_pubkey, progress);
+            Self::process_set_root_command(
+                slot_event_publisher,
+                command,
+                context,
+                my_pubkey,
+                progress,
+            );
         }
 
         loop {
             let command = bank_forks_controller_receiver.receiver().try_recv()?;
             Self::process_bank_forks_command(
+                slot_event_publisher,
                 command,
                 context,
                 progress,
@@ -1864,6 +1933,7 @@ impl ReplayStage {
     }
 
     fn process_set_root_command(
+        slot_event_publisher: &mut Publisher<SlotEvent>,
         command: SetRootCommand,
         context: &ProcessBankForksContext,
         my_pubkey: &Pubkey,
@@ -1892,7 +1962,20 @@ impl ReplayStage {
             &context.bank_forks,
             context.rpc_subscriptions.as_deref(),
             my_pubkey,
-            |bank_forks| progress.handle_new_root(bank_forks),
+            |bank_forks, removed_banks| {
+                if slot_event_publisher.is_enabled() {
+                    for bank in removed_banks {
+                        let (tid, pid) = cached_thread_and_process_id();
+                        let _ = slot_event_publisher.publish(&SlotEvent::Removed {
+                            pid,
+                            tid,
+                            timestamp_ns: monotonic_timestamp_ns(),
+                            slot: bank.slot(),
+                        });
+                    }
+                }
+                progress.handle_new_root(bank_forks);
+            },
         );
 
         // Publish the root only after its root markers are written and bank
@@ -1908,6 +1991,7 @@ impl ReplayStage {
 
     /// Process a bank forks command
     fn process_bank_forks_command(
+        slot_event_publisher: &mut Publisher<SlotEvent>,
         command: BankForksCommand,
         context: &ProcessBankForksContext,
         progress: &mut ProgressMap,
@@ -1954,6 +2038,7 @@ impl ReplayStage {
                 response_sender,
             } => {
                 let Ok(()) = Self::clear_slots(
+                    slot_event_publisher,
                     [slot],
                     &context.bank_forks,
                     progress,
@@ -1975,6 +2060,7 @@ impl ReplayStage {
         replay_timing: &mut ReplayLoopTiming,
     ) -> Result<(), ReplayStageError> {
         let NewBankForksContext {
+            slot_event_publisher,
             blockstore,
             bank_forks,
             leader_schedule_cache,
@@ -2111,7 +2197,20 @@ impl ReplayStage {
                     }
                     progress.insert(slot, fork_progress);
                 }
+                let event = slot_event_publisher.is_enabled().then(|| {
+                    let (tid, pid) = cached_thread_and_process_id();
+                    SlotEvent::Begin {
+                        pid,
+                        tid,
+                        timestamp_ns: monotonic_timestamp_ns(),
+                        slot,
+                        parent: bank.parent_slot(),
+                    }
+                });
                 forks.insert(bank);
+                if let Some(event) = event {
+                    let _ = slot_event_publisher.publish(&event);
+                }
             }
         }
         generate_new_bank_forks_write_lock.stop();
