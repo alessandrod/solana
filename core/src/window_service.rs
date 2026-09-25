@@ -5,6 +5,7 @@
 use {
     crate::{
         completed_data_sets_service::CompletedDataSetsSender,
+        events::create_event_stream,
         repair::{
             block_id_repair_service::{BlockIdRepairChannels, BlockIdRepairService},
             repair_service::{
@@ -13,10 +14,12 @@ use {
         },
         result::{Error, Result},
     },
+    agave_event_system::{EventSystem, PublisherFactory, StreamConfig},
     crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded},
     solana_ledger::{
         blockstore::{Blockstore, BlockstoreInsertionMetrics, PossibleDuplicateShred},
         blockstore_db::{DBPinnableSlice, WriteBatch},
+        events::{self, FecSetCompleted, IngestPublishers},
         shred::filter::{RetransmitSender, ShredRecoveryContext},
         sigverify_shreds::VerifiedShred,
     },
@@ -118,6 +121,7 @@ fn run_insert<'db, F>(
     metrics: &mut BlockstoreInsertionMetrics,
     ws_metrics: &mut WindowServiceMetrics,
     completed_data_sets_sender: Option<&CompletedDataSetsSender>,
+    publishers: &mut IngestPublishers,
 ) -> Result<()>
 where
     F: Fn(PossibleDuplicateShred),
@@ -141,6 +145,7 @@ where
         pinnable_slice,
         write_batch,
         &handle_duplicate,
+        publishers,
         metrics,
     )?;
 
@@ -187,6 +192,7 @@ pub(crate) struct WindowService {
 impl WindowService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        event_system: &EventSystem,
         blockstore: Arc<Blockstore>,
         repair_socket: Arc<UdpSocket>,
         block_id_repair_socket: Arc<UdpSocket>,
@@ -197,6 +203,15 @@ impl WindowService {
         outstanding_repair_requests: Arc<RwLock<OutstandingShredRepairs>>,
         repair_xdp_sender: Option<PinnedXdpSender>,
     ) -> WindowService {
+        let fec_event_factory = create_event_stream::<FecSetCompleted>(
+            event_system,
+            events::FEC_SET_COMPLETED_STREAM,
+            StreamConfig {
+                capacity: 100_000,
+                publisher_slots: 1,
+                subscriber_slots: 8,
+            },
+        );
         let bank_forks = repair_info.bank_forks.clone();
 
         let WindowServiceChannels {
@@ -237,6 +252,7 @@ impl WindowService {
 
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         let t_insert = Self::start_window_insert_thread(
+            fec_event_factory,
             exit,
             blockstore,
             sharable_banks,
@@ -275,6 +291,7 @@ impl WindowService {
     }
 
     fn start_window_insert_thread(
+        fec_event_factory: PublisherFactory<FecSetCompleted>,
         exit: Arc<AtomicBool>,
         blockstore: Arc<Blockstore>,
         sharable_banks: SharableBanks,
@@ -287,6 +304,11 @@ impl WindowService {
         Builder::new()
             .name("solWinInsert".to_string())
             .spawn(move || {
+                let mut publishers = IngestPublishers {
+                    fec_sets: fec_event_factory
+                        .try_create_publisher()
+                        .expect("fresh FEC-set stream has one publisher slot"),
+                };
                 let handle_duplicate = |possible_duplicate_shred| {
                     let _ = check_duplicate_sender.send(possible_duplicate_shred);
                 };
@@ -316,6 +338,7 @@ impl WindowService {
                         &mut metrics,
                         &mut ws_metrics,
                         completed_data_sets_sender.as_ref(),
+                        &mut publishers,
                     ) {
                         ws_metrics.record_error(&e);
                         if Self::should_exit_on_error(e) {
