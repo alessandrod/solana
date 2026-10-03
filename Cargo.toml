@@ -498,7 +498,7 @@ solana-rpc-client-types = { path = "rpc-client-types", version = "=4.5.0-alpha.4
 solana-runtime = { path = "runtime", version = "=4.5.0-alpha.4", features = ["agave-unstable-api"] }
 solana-runtime-transaction = { path = "runtime-transaction", version = "=4.5.0-alpha.4", features = ["agave-unstable-api"] }
 solana-sanitize = "3.0.1"
-solana-sbpf = { version = "=0.26.0", default-features = false }
+solana-sbpf = { version = "=0.25.0", default-features = false }
 solana-sdk-ids = "3.1.0"
 solana-secp256k1-program = "3.1.0"
 solana-secp256k1-recover = "3.3.0"
@@ -654,3 +654,4 @@ blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf410
 crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }
 librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
 rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
+solana-sbpf = { path = "../sbpf" }
