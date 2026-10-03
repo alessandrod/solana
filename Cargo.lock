@@ -10385,9 +10385,7 @@ checksum = "dcf09694a0fc14e5ffb18f9b7b7c0f15ecb6eac5b5610bf76a1853459d19daf9"
 
 [[package]]
 name = "solana-sbpf"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "770b59169074b33cce3b0c119639b7f4e022c2c7071ec3608c323394ab39bd3f"
+version = "0.25.0"
 dependencies = [
  "byteorder",
  "combine 3.8.1",
@@ -10399,7 +10397,7 @@ dependencies = [
  "rustc-demangle",
  "shuttle",
  "thiserror 2.0.21",
- "windows-sys 0.61.0",
+ "winapi",
 ]
 
 [[package]]
@@ -11595,6 +11593,7 @@ dependencies = [
  "assert_matches",
  "bencher",
  "crossbeam-channel",
+ "crossbeam-queue",
  "crossbeam-utils",
  "dashmap",
  "derive-where",
