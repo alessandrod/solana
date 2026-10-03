@@ -9052,9 +9052,7 @@ dependencies = [
 
 [[package]]
 name = "solana-sbpf"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "770b59169074b33cce3b0c119639b7f4e022c2c7071ec3608c323394ab39bd3f"
+version = "0.25.0"
 dependencies = [
  "byteorder",
  "combine 3.8.1",
@@ -9064,7 +9062,7 @@ dependencies = [
  "rand 0.8.6",
  "rustc-demangle",
  "thiserror 2.0.21",
- "windows-sys 0.61.0",
+ "winapi",
 ]
 
 [[package]]
