@@ -20,6 +20,7 @@ agave-unstable-api = []
 dev-context-only-utils = ["solana-runtime/dev-context-only-utils"]
 
 [dependencies]
+agave-event-system = { workspace = true }
 agave-jemalloc = { workspace = true, features = ["metrics"] }
 agave-wake-channel = { workspace = true }
 crossbeam-channel = { workspace = true }

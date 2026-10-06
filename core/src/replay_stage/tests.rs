@@ -161,7 +161,10 @@ impl ProcessActiveBanksContext {
             block_metadata_notifier: None,
             votor_event_sender,
             replay_mode: ForkReplayMode::Serial,
-            replay_verification_worker_pool: ReplayVerificationWorkerPool::new(NonZeroUsize::MIN),
+            replay_verification_worker_pool: ReplayVerificationWorkerPool::new(
+                NonZeroUsize::MIN,
+                None,
+            ),
             migration_status,
         }
     }
@@ -471,6 +474,7 @@ where
         &bank1_progress.replay_stats,
         &bank1_progress.replay_progress,
         &finalization_cert_sender,
+        &mut ReplayEventPublishers::default(),
     )
     .and_then(|replay_tx_count| {
         let mut poh_verify_elapsed = 0;
@@ -621,7 +625,13 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
     let missing_command = SetRootCommand {
         new_root: Block::new_unique(2),
     };
-    ReplayStage::process_set_root_command(missing_command, &context, &my_pubkey, &mut progress);
+    ReplayStage::process_set_root_command(
+        &mut Publisher::stub(),
+        missing_command,
+        &context,
+        &my_pubkey,
+        &mut progress,
+    );
     assert_eq!(bank_forks.read().unwrap().root(), 0);
     assert!(!blockstore.is_root(2));
     assert!(transaction_status_receiver.is_empty());
@@ -629,7 +639,13 @@ fn test_process_set_root_command_requires_matching_frozen_bank() {
     let mismatched_command = SetRootCommand {
         new_root: Block::new_unique(1),
     };
-    ReplayStage::process_set_root_command(mismatched_command, &context, &my_pubkey, &mut progress);
+    ReplayStage::process_set_root_command(
+        &mut Publisher::stub(),
+        mismatched_command,
+        &context,
+        &my_pubkey,
+        &mut progress,
+    );
     assert_eq!(bank_forks.read().unwrap().root(), 0);
     assert!(!blockstore.is_root(1));
     assert!(transaction_status_receiver.is_empty());
@@ -905,6 +921,7 @@ fn do_test_dead_slot_on_complete_bank(failure: CompleteBankFailure) {
                 &bank_progress.replay_stats,
                 &bank_progress.replay_progress,
                 &finalization_cert_sender,
+                &mut ReplayEventPublishers::default(),
             );
             // Verification runs concurrently with replay, so the invalid signature may be
             // observed here or while completing the bank below.
