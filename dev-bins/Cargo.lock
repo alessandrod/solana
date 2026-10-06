@@ -7911,6 +7911,7 @@ name = "solana-runtime"
 version = "5.0.0-alpha.0"
 dependencies = [
  "agave-bls-cert-verify",
+ "agave-event-system",
  "agave-feature-set",
  "agave-fs",
  "agave-math-utils",
@@ -8996,6 +8997,7 @@ dependencies = [
 name = "solana-unified-scheduler-pool"
 version = "5.0.0-alpha.0"
 dependencies = [
+ "agave-event-system",
  "agave-jemalloc",
  "agave-wake-channel",
  "crossbeam-channel",

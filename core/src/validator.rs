@@ -10,6 +10,7 @@ use {
         },
         block_creation_loop::{BlockCreationLoop, BlockCreationLoopConfig, ReplayHighestFrozen},
         completed_data_sets_service::CompletedDataSetsService,
+        events::create_event_stream,
         forwarding_stage::ForwardingClientConfig,
         repair::{
             self, repair_handler::RepairHandlerType, serve_repair_service::ServeRepairService,
@@ -25,7 +26,7 @@ use {
         tpu::{Tpu, TpuSockets},
         tvu::{AlpenglowInitializationState, Tvu, TvuConfig, TvuSockets},
     },
-    agave_event_system::{EventSystem, stream_policy::StreamPolicy},
+    agave_event_system::{EventSystem, StreamConfig, stream_policy::StreamPolicy},
     agave_jemalloc::group::ArenaGroup,
     agave_snapshots::{
         SnapshotInterval, snapshot_archive_info::SnapshotArchiveInfoGetter as _,
@@ -128,6 +129,10 @@ use {
         commitment::BlockCommitmentCache,
         dependency_tracker::DependencyTracker,
         prioritization_fee_cache::PrioritizationFeeCache,
+        replay_events::{
+            ENTRY_EVENT_STREAM, EntryEvent, ReplayEventFactories, TRANSACTION_EVENT_STREAM,
+            TransactionEvent,
+        },
         runtime_config::RuntimeConfig,
         snapshot_bank_utils,
         snapshot_controller::SnapshotController,
@@ -921,7 +926,7 @@ impl Validator {
                 max_complete_and_rooted_transaction_status_slot,
                 rpc_notification_channel,
             },
-            blockstore_process_options,
+            mut blockstore_process_options,
             blockstore_root_scan,
             pruned_banks_receiver,
             entry_notifier_service,
@@ -942,6 +947,25 @@ impl Validator {
         .map_err(ValidatorError::Other)?;
 
         let event_system = initialize_event_system(&blockstore)?;
+        let replay_stream_config = StreamConfig {
+            capacity: 100_000,
+            publisher_slots: 256,
+            subscriber_slots: 8,
+        };
+        let replay_event_factories = ReplayEventFactories {
+            entries: create_event_stream::<EntryEvent>(
+                &event_system,
+                ENTRY_EVENT_STREAM,
+                replay_stream_config,
+            ),
+            transactions: create_event_stream::<TransactionEvent>(
+                &event_system,
+                TRANSACTION_EVENT_STREAM,
+                replay_stream_config,
+            ),
+        };
+        blockstore_process_options.replay_event_factories = Some(replay_event_factories.clone());
+
         let (root_slot, hard_forks) = {
             let root_bank = bank_forks.read().unwrap().root_bank();
             (root_bank.slot(), root_bank.hard_forks())
@@ -1116,6 +1140,7 @@ impl Validator {
             transaction_status_sender.clone(),
             prioritization_fee_cache.clone(),
             execution_arenas.clone(),
+            Some(replay_event_factories.transactions.clone()),
         );
         bank_forks
             .write()
@@ -1616,6 +1641,7 @@ impl Validator {
             completed_data_sets_sender,
             bank_notification_sender.clone(),
             TvuConfig {
+                replay_event_factories: Some(replay_event_factories),
                 blockstore_cleanup_strategy: config.blockstore_cleanup_strategy,
                 shred_version: node.info.shred_version(),
                 repair_validators: config.repair_validators.clone(),
