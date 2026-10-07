@@ -7625,6 +7625,7 @@ version = "5.0.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
  "itertools 0.15.0",
+ "libc",
  "log",
  "qualifier_attr",
  "rand 0.9.4",
@@ -8496,6 +8497,7 @@ dependencies = [
 name = "solana-svm"
 version = "5.0.0-alpha.0"
 dependencies = [
+ "agave-event-system",
  "agave-feature-set",
  "agave-precompiles",
  "ahash 0.8.12",
