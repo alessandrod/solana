@@ -75,6 +75,9 @@ static_assertions = { workspace = true }
 thiserror = { workspace = true }
 wincode = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 libsecp256k1 = { workspace = true }
 openssl = { workspace = true }
