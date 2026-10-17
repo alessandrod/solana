@@ -3,9 +3,15 @@
 use {
     super::{
         broadcast_utils::{self, BroadcastItem, ReceiveResults},
+        events::EntryShredded,
         *,
     },
     crate::cluster_nodes::ClusterNodesCache,
+    agave_event_system::{
+        PublisherFactory,
+        event_metadata::{cached_thread_and_process_id, monotonic_timestamp_ns},
+        publisher::Publisher,
+    },
     agave_votor::event::VotorEventSender,
     agave_votor_messages::consensus_message::{Block, BlockId},
     solana_cost_model::shred_limit::{
@@ -21,8 +27,12 @@ use {
     solana_runtime::bank::Bank,
     solana_sha256_hasher::hashv,
     solana_time_utils::AtomicInterval,
-    std::{collections::VecDeque, sync::RwLock},
+    std::{cell::RefCell, collections::VecDeque, sync::RwLock},
 };
+
+thread_local! {
+    static ENTRY_EVENTS: RefCell<Option<Publisher<EntryShredded>>> = const { RefCell::new(None) };
+}
 
 // Expect blacklist events to be extremely rare, so we can tightly bound the
 // data structure. Need to be able to hold a full leader span, and we'll go
@@ -31,6 +41,7 @@ const MAX_BROADCAST_BLACKLIST_SIZE: usize = 16;
 
 #[derive(Clone)]
 pub struct StandardBroadcastRun {
+    entry_events: Option<PublisherFactory<EntryShredded>>,
     slot: Slot,
     // Parent encoded in shred headers. This must remain stable for the slot
     // because it is used to derive PARENT_OFFSET.
@@ -72,12 +83,14 @@ impl StandardBroadcastRun {
         shred_version: u16,
         votor_event_sender: VotorEventSender,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
+        entry_events: Option<PublisherFactory<EntryShredded>>,
     ) -> Self {
         let cluster_nodes_cache = Arc::new(ClusterNodesCache::<BroadcastStage>::new(
             CLUSTER_NODES_CACHE_NUM_EPOCH_CAP,
             CLUSTER_NODES_CACHE_TTL,
         ));
         Self {
+            entry_events,
             slot: Slot::MAX,
             parent: Slot::MAX,
             parent_block_id: BlockId::default(),
@@ -423,6 +436,8 @@ impl StandardBroadcastRun {
         };
 
         if let Some(component) = component {
+            let data_shred_start = self.next_shred_index;
+            let code_shred_start = self.next_code_index;
             shreds.extend(
                 self.component_to_shreds(
                     keypair,
@@ -433,6 +448,30 @@ impl StandardBroadcastRun {
                 )
                 .unwrap(),
             );
+            if let BlockComponent::EntryBatch(entries) = &component {
+                ENTRY_EVENTS.with_borrow_mut(|publisher| {
+                    if let Some(publisher) = publisher.as_mut()
+                        && publisher.is_enabled()
+                    {
+                        let (tid, pid) = cached_thread_and_process_id();
+                        let timestamp_ns = monotonic_timestamp_ns();
+                        for entry in entries {
+                            let _ = publisher.publish(&EntryShredded {
+                                pid,
+                                tid,
+                                timestamp_ns,
+                                bank_id: bank.bank_id().into(),
+                                slot: bank.slot(),
+                                entry_hash: entry.hash.to_bytes(),
+                                data_shred_start,
+                                data_shred_end: self.next_shred_index,
+                                code_shred_start,
+                                code_shred_end: self.next_code_index,
+                            });
+                        }
+                    }
+                });
+            }
             self.maybe_update_parent_from_component(&component);
         }
 
@@ -610,6 +649,14 @@ impl StandardBroadcastRun {
 }
 
 impl BroadcastRun for StandardBroadcastRun {
+    fn initialize_thread(&self) {
+        ENTRY_EVENTS.set(
+            self.entry_events
+                .as_ref()
+                .and_then(|factory| factory.try_create_publisher()),
+        );
+    }
+
     fn run<'db>(
         &mut self,
         keypair: &Keypair,
@@ -784,6 +831,7 @@ mod test {
             0,
             votor_event_sender,
             test_leader_schedule_cache(&parent_bank),
+            None,
         );
         let (blockstore_sender, blockstore_receiver) = bounded(1024);
         let (socket_sender, socket_receiver) = bounded(1024);
@@ -917,8 +965,12 @@ mod test {
         let mut pinnable_slice = blockstore.new_pinnable_slice();
         let mut write_batch = blockstore.get_write_batch();
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
-        let mut standard_broadcast_run =
-            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        let mut standard_broadcast_run = StandardBroadcastRun::new(
+            0,
+            votor_event_sender,
+            test_leader_schedule_cache(&bank),
+            None,
+        );
 
         standard_broadcast_run
             .process_receive_results(
@@ -944,8 +996,12 @@ mod test {
         let keypair = Arc::new(Keypair::new());
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
         let bank = Bank::new_for_tests(&create_genesis_config(10_000).genesis_config);
-        let mut run =
-            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        let mut run = StandardBroadcastRun::new(
+            0,
+            votor_event_sender,
+            test_leader_schedule_cache(&bank),
+            None,
+        );
         assert!(run.completed);
 
         // Set up the slot to be interrupted
@@ -996,8 +1052,12 @@ mod test {
 
         // Step 1: Make an incomplete transmission for slot 1
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
-        let mut standard_broadcast_run =
-            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank0));
+        let mut standard_broadcast_run = StandardBroadcastRun::new(
+            0,
+            votor_event_sender,
+            test_leader_schedule_cache(&bank0),
+            None,
+        );
         standard_broadcast_run
             .test_process_receive_results(
                 &leader_keypair,
@@ -1145,8 +1205,12 @@ mod test {
         let mut write_batch = blockstore.get_write_batch();
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
         let mut last_tick_height = bank.tick_height();
-        let mut standard_broadcast_run =
-            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        let mut standard_broadcast_run = StandardBroadcastRun::new(
+            0,
+            votor_event_sender,
+            test_leader_schedule_cache(&bank),
+            None,
+        );
         let mut process_ticks = |num_ticks| {
             let ticks = create_ticks(num_ticks, 0, genesis_config.hash());
             last_tick_height += ticks.len() as u64;
@@ -1216,8 +1280,12 @@ mod test {
         };
 
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
-        let mut standard_broadcast_run =
-            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        let mut standard_broadcast_run = StandardBroadcastRun::new(
+            0,
+            votor_event_sender,
+            test_leader_schedule_cache(&bank),
+            None,
+        );
         standard_broadcast_run
             .test_process_receive_results(
                 &leader_keypair,
@@ -1258,8 +1326,12 @@ mod test {
             .unwrap();
 
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
-        let mut standard_broadcast_run =
-            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank1));
+        let mut standard_broadcast_run = StandardBroadcastRun::new(
+            0,
+            votor_event_sender,
+            test_leader_schedule_cache(&bank1),
+            None,
+        );
         let (bsend, brecv) = bounded(1024);
         let (ssend, srecv) = bounded(1024);
         let mut pinnable_slice = blockstore.new_pinnable_slice();
@@ -1374,8 +1446,12 @@ mod test {
         let keypair = Keypair::new();
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
         let bank = Bank::new_for_tests(&create_genesis_config(10_000).genesis_config);
-        let mut bs =
-            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        let mut bs = StandardBroadcastRun::new(
+            0,
+            votor_event_sender,
+            test_leader_schedule_cache(&bank),
+            None,
+        );
         bs.slot = 1;
         bs.parent = 0;
         bs.max_data_shreds_per_slot = 1000;
@@ -1407,8 +1483,12 @@ mod test {
         let keypair = Keypair::new();
         let (votor_event_sender, _votor_event_receiver) = bounded(1024);
         let bank = Bank::new_for_tests(&create_genesis_config(10_000).genesis_config);
-        let mut bs =
-            StandardBroadcastRun::new(0, votor_event_sender, test_leader_schedule_cache(&bank));
+        let mut bs = StandardBroadcastRun::new(
+            0,
+            votor_event_sender,
+            test_leader_schedule_cache(&bank),
+            None,
+        );
         bs.slot = 12;
         bs.parent = 10;
         let original_parent_block_id = BlockId::new_unique();

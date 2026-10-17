@@ -35,6 +35,7 @@ impl<D: AsRef<[u8]>> RuntimeTransaction<SanitizedTransactionView<D>> {
     ) -> Result<Self> {
         from_sanitized_transaction_view(&transaction, message_hash).map(|meta| RuntimeTransaction {
             implicit_read_locks: Vec::new(),
+            trace: None,
             transaction,
             meta,
         })
@@ -48,6 +49,7 @@ impl<'a, D: AsRef<[u8]>> RuntimeTransaction<&'a SanitizedTransactionView<D>> {
     ) -> Result<Self> {
         from_sanitized_transaction_view(transaction, message_hash).map(|meta| RuntimeTransaction {
             implicit_read_locks: Vec::new(),
+            trace: None,
             transaction,
             meta,
         })
@@ -110,6 +112,7 @@ impl<D: AsRef<[u8]>> RuntimeTransaction<ResolvedTransactionView<D>> {
             transaction,
             meta,
             implicit_read_locks,
+            trace,
         } = statically_loaded_runtime_tx;
         // transaction-view does not distinguish between different types of errors here.
         // return generic sanitize failure error here.
@@ -121,6 +124,7 @@ impl<D: AsRef<[u8]>> RuntimeTransaction<ResolvedTransactionView<D>> {
         crate::transaction_limits::validate_unique_account_keys(transaction.account_keys())?;
         Ok(Self {
             implicit_read_locks,
+            trace,
             transaction,
             meta,
         })

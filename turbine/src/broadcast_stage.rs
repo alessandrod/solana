@@ -4,12 +4,14 @@ use {
     self::{
         broadcast_duplicates_run::{BroadcastDuplicatesConfig, BroadcastDuplicatesRun},
         broadcast_metrics::*,
+        events::EntryShredded,
         standard_broadcast_run::StandardBroadcastRun,
     },
     crate::{
         XdpSender,
         cluster_nodes::{ClusterNodes, ClusterNodesCache},
     },
+    agave_event_system::PublisherFactory,
     agave_votor::event::VotorEventSender,
     crossbeam_channel::{
         Receiver, RecvError, RecvTimeoutError, SendError, Sender, TrySendError, bounded,
@@ -52,6 +54,7 @@ use {
 pub mod broadcast_duplicates_run;
 pub mod broadcast_metrics;
 pub(crate) mod broadcast_utils;
+pub mod events;
 pub(crate) mod standard_broadcast_run;
 
 const _: () = const {
@@ -169,6 +172,7 @@ impl BroadcastStageType {
         shred_version: u16,
         xdp_sender: Option<XdpSender>,
         votor_event_sender: VotorEventSender,
+        entry_events: Option<PublisherFactory<EntryShredded>>,
     ) -> BroadcastStage {
         match self {
             BroadcastStageType::Standard => BroadcastStage::new(
@@ -178,7 +182,12 @@ impl BroadcastStageType {
                 exit_sender,
                 blockstore,
                 bank_forks,
-                StandardBroadcastRun::new(shred_version, votor_event_sender, leader_schedule_cache),
+                StandardBroadcastRun::new(
+                    shred_version,
+                    votor_event_sender,
+                    leader_schedule_cache,
+                    entry_events,
+                ),
                 xdp_sender,
             ),
 
@@ -197,6 +206,8 @@ impl BroadcastStageType {
 }
 
 trait BroadcastRun {
+    fn initialize_thread(&self) {}
+
     fn run<'db>(
         &mut self,
         keypair: &Keypair,
@@ -255,6 +266,7 @@ impl BroadcastStage {
         blockstore_sender: &Sender<(Arc<Vec<Shred>>, Option<BroadcastShredBatchInfo>)>,
         mut broadcast_stage_run: impl BroadcastRun,
     ) {
+        broadcast_stage_run.initialize_thread();
         let mut pinnable_slice = blockstore.new_pinnable_slice();
         let mut write_batch = blockstore.get_write_batch();
         loop {
@@ -671,7 +683,12 @@ pub mod test {
             exit_sender,
             blockstore.clone(),
             bank_forks,
-            StandardBroadcastRun::new(0, votor_event_sender, leader_schedule_cache),
+            StandardBroadcastRun::new(
+                0,
+                votor_event_sender,
+                leader_schedule_cache,
+                None,
+            ),
             None,
         );
 

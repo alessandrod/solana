@@ -9392,6 +9392,7 @@ dependencies = [
  "solana-packet",
  "solana-perf",
  "solana-pubkey 4.4.0",
+ "solana-runtime-transaction",
  "solana-sdk-ids",
  "solana-short-vec",
  "solana-signature",
@@ -9412,6 +9413,7 @@ dependencies = [
 name = "solana-poh"
 version = "5.0.0-alpha.1"
 dependencies = [
+ "agave-event-system",
  "agave-logger",
  "agave-votor-messages",
  "arc-swap",
@@ -9434,6 +9436,7 @@ dependencies = [
  "solana-poh-config",
  "solana-pubkey 4.4.0",
  "solana-runtime",
+ "solana-runtime-transaction",
  "solana-sha256-hasher",
  "solana-signer",
  "solana-system-transaction",
@@ -10773,7 +10776,9 @@ dependencies = [
 name = "solana-streamer"
 version = "5.0.0-alpha.1"
 dependencies = [
+ "agave-event-system",
  "agave-logger",
+ "agave-transaction-view",
  "agave-wake-channel",
  "anyhow",
  "anza-quinn",
@@ -10799,6 +10804,7 @@ dependencies = [
  "solana-packet",
  "solana-perf",
  "solana-pubkey 4.4.0",
+ "solana-runtime-transaction",
  "solana-signer",
  "solana-streamer",
  "solana-time-utils",
@@ -11432,6 +11438,7 @@ dependencies = [
 name = "solana-turbine"
 version = "5.0.0-alpha.1"
 dependencies = [
+ "agave-event-system",
  "agave-logger",
  "agave-shred-wire-format",
  "agave-votor",
