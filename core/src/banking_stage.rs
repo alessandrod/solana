@@ -2,7 +2,10 @@
 //! to construct a software pipeline.
 
 use {
-    self::{committer::Committer, consumer::Consumer, decision_maker::DecisionMaker},
+    self::{
+        committer::Committer, consumer::Consumer, decision_maker::DecisionMaker,
+        events::TransactionEventFactories,
+    },
     crate::{
         banking_stage::{
             consume_worker::ConsumeWorker,
@@ -49,6 +52,7 @@ use {
     },
 };
 
+pub mod events;
 pub mod transaction_scheduler;
 
 mod alpenglow_timing;
@@ -95,6 +99,7 @@ pub struct BankingStage {
     banking_control_receiver: mpsc::Receiver<BankingControlMsg>,
     non_vote_receiver: BankingPacketReceiver,
     transaction_recorder: TransactionRecorder,
+    transaction_events: Option<TransactionEventFactories>,
     poh_recorder: Arc<RwLock<PohRecorder>>,
     bank_forks: Arc<RwLock<BankForks>>,
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -112,6 +117,7 @@ impl BankingStage {
         block_production_method: BlockProductionMethod,
         poh_recorder: Arc<RwLock<PohRecorder>>,
         transaction_recorder: TransactionRecorder,
+        transaction_events: Option<TransactionEventFactories>,
         non_vote_receiver: BankingPacketReceiver,
         banking_control_receiver: mpsc::Receiver<BankingControlMsg>,
         num_workers: NonZeroUsize,
@@ -136,6 +142,7 @@ impl BankingStage {
             banking_control_receiver,
             non_vote_receiver,
             transaction_recorder,
+            transaction_events,
             poh_recorder,
             bank_forks,
             alpenglow_slot_clock,
@@ -316,6 +323,7 @@ impl BankingStage {
                 Consumer::new(
                     self.committer.clone(),
                     self.transaction_recorder.clone(),
+                    self.transaction_events.clone(),
                     self.log_messages_bytes_limit,
                 ),
                 finished_work_sender.clone(),
@@ -343,6 +351,10 @@ impl BankingStage {
             finished_work_receiver,
             GreedySchedulerConfig::default(),
         );
+        let transaction_events = self
+            .transaction_events
+            .as_ref()
+            .map(|factories| factories.lifecycle.clone());
         let exit = exit.clone();
         let shutdown_signal = self.banking_shutdown_signal.clone();
         threads.push(
@@ -356,6 +368,7 @@ impl BankingStage {
                         receive_and_buffer,
                         sharable_banks,
                         scheduler,
+                        transaction_events,
                         worker_metrics,
                         priority_floor,
                     );
@@ -452,6 +465,7 @@ mod external {
                     Consumer::new(
                         self.committer.clone(),
                         self.transaction_recorder.clone(),
+                        None,
                         self.log_messages_bytes_limit,
                     ),
                     allocator,
@@ -491,6 +505,7 @@ mod external {
                     Consumer::new(
                         self.committer.clone(),
                         self.transaction_recorder.clone(),
+                        None,
                         self.log_messages_bytes_limit,
                     ),
                     allocator,
@@ -757,6 +772,7 @@ mod tests {
             BlockProductionMethod::CentralSchedulerGreedy,
             poh_recorder,
             transaction_recorder,
+            None,
             non_vote_receiver,
             mpsc::channel(1).1,
             DEFAULT_NUM_WORKERS,
@@ -807,6 +823,7 @@ mod tests {
             BlockProductionMethod::CentralSchedulerGreedy,
             poh_recorder.clone(),
             transaction_recorder,
+            None,
             non_vote_receiver,
             mpsc::channel(1).1,
             DEFAULT_NUM_WORKERS,
@@ -925,6 +942,7 @@ mod tests {
             BlockProductionMethod::CentralSchedulerGreedy,
             poh_recorder.clone(),
             transaction_recorder,
+            None,
             non_vote_receiver,
             mpsc::channel(1).1,
             DEFAULT_NUM_WORKERS,
