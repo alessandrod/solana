@@ -6,7 +6,8 @@ use {
         admin_rpc_post_init::{KeyUpdaterType, KeyUpdaters},
         banking_channels::Channels,
         banking_stage::{
-            BankingControlMsg, BankingStage, BankingStageHandle, events::TransactionEventFactories,
+            BankingControlMsg, BankingStage, BankingStageHandle,
+            events::{SchedulerSlotEvent, TransactionEventFactories},
             transaction_scheduler::scheduler_controller::SchedulerConfig,
         },
         fetch_stage::FetchStage,
@@ -48,7 +49,10 @@ use {
     },
     solana_turbine::{
         XdpSender as TurbineXdpSender,
-        broadcast_stage::{BroadcastStage, BroadcastStageType, events::EntryShredded},
+        broadcast_stage::{
+            BroadcastStage, BroadcastStageType,
+            events::{BroadcastSlotEvent, EntryShredded},
+        },
     },
     std::{
         collections::{HashMap, HashSet},
@@ -74,6 +78,8 @@ pub struct TpuEventFactories {
     pub ingress: PublisherFactory<IngressEvent>,
     pub transactions: TransactionEventFactories,
     pub entries: PublisherFactory<EntryShredded>,
+    pub scheduler_slots: PublisherFactory<SchedulerSlotEvent>,
+    pub broadcast_slots: PublisherFactory<BroadcastSlotEvent>,
 }
 
 /// Size of the channel between streamer and TPU sigverify stage. The values have been selected to
@@ -257,6 +263,7 @@ impl Tpu {
             poh_recorder.clone(),
             transaction_recorder,
             Some(event_factories.transactions),
+            Some(event_factories.scheduler_slots),
             non_vote_receiver,
             // Votes are not ingested. A disconnected receiver would shut down banking stage.
             crossbeam_channel::never(),
@@ -321,6 +328,7 @@ impl Tpu {
             turbine_xdp_sender,
             votor_event_sender,
             Some(event_factories.entries),
+            Some(event_factories.broadcast_slots),
         );
 
         let mut key_notifiers = key_notifiers.write().unwrap();
