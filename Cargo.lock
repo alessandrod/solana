@@ -11649,6 +11649,7 @@ dependencies = [
  "agave-event-system",
  "agave-jemalloc",
  "agave-logger",
+ "agave-wake-channel",
  "assert_matches",
  "crossbeam-channel",
  "crossbeam-queue",

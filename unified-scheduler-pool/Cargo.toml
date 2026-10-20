@@ -22,6 +22,7 @@ dev-context-only-utils = ["solana-runtime/dev-context-only-utils"]
 [dependencies]
 agave-event-system = { workspace = true }
 agave-jemalloc = { workspace = true, features = ["metrics"] }
+agave-wake-channel = { workspace = true }
 assert_matches = { workspace = true }
 crossbeam-channel = { workspace = true }
 crossbeam-utils = { workspace = true }

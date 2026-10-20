@@ -9134,6 +9134,7 @@ version = "4.5.0-alpha.4"
 dependencies = [
  "agave-event-system",
  "agave-jemalloc",
+ "agave-wake-channel",
  "assert_matches",
  "crossbeam-channel",
  "crossbeam-queue",
