@@ -2440,7 +2440,9 @@ fn test_existing_shred_index_with_different_signature() {
     assert_ne!(conflicting_shred.signature(), original_shred.signature());
 
     let mut write_batch = blockstore.get_write_batch();
-    let mut shred_insertion_tracker = ShredInsertionTracker::new(1, &mut write_batch);
+    let mut publishers = IngestPublishers::default();
+    let mut shred_insertion_tracker =
+        ShredInsertionTracker::new(1, &mut write_batch, &mut publishers);
     let is_trusted = false;
     blockstore
         .check_insert_coding_shred(
@@ -2539,7 +2541,9 @@ fn test_existing_coding_shred_index_with_different_position(relabeled_first: boo
         (honest_shred, relabeled_shred)
     };
     let mut write_batch = blockstore.get_write_batch();
-    let mut shred_insertion_tracker = ShredInsertionTracker::new(1, &mut write_batch);
+    let mut publishers = IngestPublishers::default();
+    let mut shred_insertion_tracker =
+        ShredInsertionTracker::new(1, &mut write_batch, &mut publishers);
     let is_trusted = false;
     blockstore
         .check_insert_coding_shred(
