@@ -19,6 +19,7 @@ use {
         validator::BlockProductionMethod,
     },
     agave_banking_stage_ingress_types::{BankingPacketReceiver, SchedulerPriorityFloor},
+    agave_jemalloc::{arena_for_worker, group::ArenaGroup, jemalloc::DisableThreadTcacheOnDrop},
     agave_votor::slot_clock::SharedAlpenglowSlotClock,
     crossbeam_channel::{Receiver, Sender, bounded},
     futures::{StreamExt, stream::FuturesUnordered},
@@ -333,6 +334,7 @@ impl LikeClusterInfo for Arc<ClusterInfo> {
 pub struct BankingStage {
     banking_shutdown_signal: CancellationToken,
     worker_exit_signal: Arc<AtomicBool>,
+    worker_thread_arenas: Option<Arc<ArenaGroup>>,
     banking_control_receiver: mpsc::Receiver<BankingControlMsg>,
     tpu_vote_receiver: BankingPacketReceiver,
     gossip_vote_receiver: BankingPacketReceiver,
@@ -361,6 +363,7 @@ impl BankingStage {
         banking_control_receiver: mpsc::Receiver<BankingControlMsg>,
         num_workers: NonZeroUsize,
         scheduler_config: SchedulerConfig,
+        worker_thread_arenas: Option<Arc<ArenaGroup>>,
         transaction_status_sender: Option<TransactionStatusSender>,
         replay_vote_sender: ReplayVoteSender,
         log_messages_bytes_limit: Option<usize>,
@@ -381,6 +384,7 @@ impl BankingStage {
         let manager = BankingStage {
             banking_shutdown_signal: banking_shutdown_signal.clone(),
             worker_exit_signal: Arc::new(AtomicBool::new(false)),
+            worker_thread_arenas,
             banking_control_receiver,
             tpu_vote_receiver,
             gossip_vote_receiver,
@@ -558,6 +562,10 @@ impl BankingStage {
         let mut worker_metrics = Vec::with_capacity(num_workers);
         for (index, work_receiver) in work_receivers.into_iter().enumerate() {
             let id = index as u32;
+            let assigned_arena = self
+                .worker_thread_arenas
+                .as_ref()
+                .map(|arenas| arena_for_worker(arenas, index));
             let consume_worker = ConsumeWorker::new(
                 exit.clone(),
                 work_receiver,
@@ -574,7 +582,17 @@ impl BankingStage {
             threads.push(
                 Builder::new()
                     .name(format!("solCoWorker{id:02}"))
-                    .spawn(|| {
+                    .spawn(move || {
+                        let _disable_tcache_on_exit = if let Some(arena) = assigned_arena {
+                            arena
+                                .bind_current_thread_permanently()
+                                .expect("failed to bind banking worker thread to jemalloc arena");
+
+                            Some(DisableThreadTcacheOnDrop::new(arena, index))
+                        } else {
+                            None
+                        };
+
                         if let Err(err) = consume_worker.run() {
                             error!("Internal consume worker error; err={err}");
                         }
@@ -727,6 +745,10 @@ mod external {
             ) in workers.into_iter().enumerate()
             {
                 let id = index as u32;
+                let assigned_arena = self
+                    .worker_thread_arenas
+                    .as_ref()
+                    .map(|arenas| arena_for_worker(arenas, index));
                 let consume_worker = ExternalWorker::new(
                     self.worker_exit_signal.clone(),
                     Consumer::new(
@@ -743,6 +765,17 @@ mod external {
                     Builder::new()
                         .name(format!("solECoWorker{id:02}"))
                         .spawn(move || {
+                            let _disable_tcache_on_exit = if let Some(arena) = assigned_arena {
+                                arena.bind_current_thread_permanently().expect(
+                                    "failed to bind external banking worker thread to jemalloc \
+                                     arena",
+                                );
+
+                                Some(DisableThreadTcacheOnDrop::new(arena, index))
+                            } else {
+                                None
+                            };
+
                             if let Err(err) =
                                 consume_worker.run_execution_worker(pack_to_worker, worker_to_pack)
                             {
@@ -966,6 +999,12 @@ mod tests {
         solana_transaction::{Transaction, sanitized::SanitizedTransaction},
         std::{sync::atomic::Ordering, thread::sleep, time::Instant},
     };
+    #[cfg(not(any(target_env = "msvc", target_os = "freebsd")))]
+    use {
+        jemalloc_ctl::{epoch, raw},
+        std::{ffi::CString, os::raw::c_uint},
+        test_case::test_case,
+    };
 
     pub(crate) fn sanitize_transactions(
         txs: Vec<Transaction>,
@@ -1016,6 +1055,7 @@ mod tests {
                 scheduler_pacing: SchedulerPacing::Disabled,
             },
             None,
+            None,
             replay_vote_sender,
             None,
             bank_forks,
@@ -1029,6 +1069,103 @@ mod tests {
         drop(gossip_vote_sender);
         exit.store(true, Ordering::Relaxed);
         banking_stage.join().unwrap();
+        poh_service.join().unwrap();
+    }
+
+    #[cfg(not(any(target_env = "msvc", target_os = "freebsd")))]
+    fn wait_for_arena_thread_counts(arenas: &ArenaGroup, expected: &[c_uint]) {
+        let controls = (0..arenas.len())
+            .map(|index| {
+                CString::new(format!("stats.arenas.{}.nthreads", arenas[index].id())).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+
+        loop {
+            epoch::advance().unwrap();
+            let actual = controls
+                .iter()
+                .map(|name| {
+                    // SAFETY: jemalloc reports the arena thread count as an unsigned int.
+                    unsafe { raw::read::<c_uint>(name.as_bytes_with_nul()) }.unwrap()
+                })
+                .collect::<Vec<_>>();
+            if actual == expected {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "expected arena thread counts {expected:?}, got {actual:?}"
+            );
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(not(any(target_env = "msvc", target_os = "freebsd")))]
+    #[test_case(1, [&[1], &[2], &[4]]; "single_arena_shared")]
+    #[test_case(2, [&[0, 1], &[0, 2], &[0, 4]]; "shared_worker_arena")]
+    #[test_case(3, [&[0, 1, 0], &[0, 1, 1], &[0, 2, 2]]; "round_robin")]
+    fn test_banking_stage_worker_arenas(arena_count: usize, thread_counts: [&[c_uint]; 3]) {
+        let genesis_config = create_genesis_config(2).genesis_config;
+        let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let banking_tracer = BankingTracer::new_disabled();
+        let channels = banking_tracer.create_channels();
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Arc::new(Blockstore::open(ledger_path.path()).unwrap());
+        let (
+            exit,
+            poh_recorder,
+            _poh_controller,
+            transaction_recorder,
+            poh_service,
+            _entry_receiver,
+        ) = create_test_recorder(bank, blockstore, None, None);
+        let (replay_vote_sender, _replay_vote_receiver) = bounded(1024);
+        let (control_sender, control_receiver) = mpsc::channel(1);
+        let arenas =
+            Arc::new(ArenaGroup::new(arena_count, 16 * 1024 * 1024, 64 * 1024 * 1024).unwrap());
+
+        let banking_stage = BankingStage::new_num_threads(
+            BlockProductionMethod::CentralSchedulerGreedy,
+            poh_recorder,
+            transaction_recorder,
+            channels.non_vote_receiver.clone(),
+            channels.tpu_vote_receiver.clone(),
+            channels.gossip_vote_receiver.clone(),
+            control_receiver,
+            NonZeroUsize::new(1).unwrap(),
+            SchedulerConfig {
+                scheduler_pacing: SchedulerPacing::Disabled,
+            },
+            Some(arenas.clone()),
+            None,
+            replay_vote_sender,
+            None,
+            bank_forks,
+            SharedAlpenglowSlotClock::default(),
+            None,
+            Arc::default(),
+            Arc::new(SchedulerPriorityFloor::new()),
+        );
+
+        for (num_workers, expected) in [1, 2, 4].into_iter().zip(thread_counts) {
+            if num_workers > 1 {
+                control_sender
+                    .blocking_send(BankingControlMsg::Internal {
+                        block_production_method: BlockProductionMethod::CentralSchedulerGreedy,
+                        num_workers: NonZeroUsize::new(num_workers).unwrap(),
+                        config: SchedulerConfig {
+                            scheduler_pacing: SchedulerPacing::Disabled,
+                        },
+                    })
+                    .unwrap();
+            }
+            wait_for_arena_thread_counts(&arenas, expected);
+        }
+
+        banking_stage.join().unwrap();
+        wait_for_arena_thread_counts(&arenas, &vec![0; arena_count]);
+        exit.store(true, Ordering::Relaxed);
         poh_service.join().unwrap();
     }
 
@@ -1078,6 +1215,7 @@ mod tests {
             SchedulerConfig {
                 scheduler_pacing: SchedulerPacing::Disabled,
             },
+            None,
             None,
             replay_vote_sender,
             None,
@@ -1231,6 +1369,7 @@ mod tests {
                 SchedulerConfig {
                     scheduler_pacing: SchedulerPacing::Disabled,
                 },
+                None,
                 None,
                 replay_vote_sender,
                 None,
