@@ -10044,6 +10044,7 @@ dependencies = [
  "agave-jemalloc",
  "assert_matches",
  "crossbeam-channel",
+ "crossbeam-queue",
  "crossbeam-utils",
  "dashmap",
  "derive-where",
