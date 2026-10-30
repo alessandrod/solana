@@ -81,6 +81,7 @@ name = "agave-bls-sigverify"
 version = "4.5.0-alpha.4"
 dependencies = [
  "agave-bls-cert-verify",
+ "agave-event-system",
  "agave-math-utils",
  "agave-votor-messages",
  "agave-votor-transport",
@@ -402,7 +403,7 @@ dependencies = [
  "agave-feature-set",
  "libsecp256k1",
  "openssl",
- "solana-ed25519",
+ "solana-ed25519 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "solana-ed25519-program",
  "solana-keccak-hasher",
  "solana-message",
@@ -538,6 +539,7 @@ name = "agave-votor"
 version = "4.5.0-alpha.4"
 dependencies = [
  "agave-bls-sigverify",
+ "agave-event-system",
  "agave-logger",
  "agave-math-utils",
  "agave-votor-messages",
@@ -595,6 +597,7 @@ dependencies = [
  "solana-signer-store",
  "thiserror 2.0.21",
  "wincode",
+ "wincode-dynamic",
 ]
 
 [[package]]
@@ -6095,13 +6098,11 @@ dependencies = [
 [[package]]
 name = "solana-address"
 version = "2.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "451294fdd4dde59ae27213695e2333eaaa39035e1f099f68644d2aa3ca0e2edd"
+source = "git+https://github.com/anza-xyz/solana-sdk?rev=3ebc2b4406aa82cc9e78bbc2e51fc1f493286295#3ebc2b4406aa82cc9e78bbc2e51fc1f493286295"
 dependencies = [
  "borsh",
  "bytemuck",
  "bytemuck_derive",
- "curve25519-dalek",
  "five8",
  "five8_const",
  "rand 0.9.4",
@@ -6110,6 +6111,7 @@ dependencies = [
  "sha2-const-stable",
  "solana-atomic-u64",
  "solana-define-syscall 5.3.0",
+ "solana-ed25519 0.2.4 (git+https://github.com/2501babe/cryptography?branch=fast-oncrv)",
  "solana-nullable",
  "solana-program-error",
  "solana-sanitize",
@@ -6809,6 +6811,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-ed25519"
+version = "0.2.4"
+source = "git+https://github.com/2501babe/cryptography?branch=fast-oncrv#67001445594ba5efe8cd4de0d1cecc80f1f66b18"
+dependencies = [
+ "cfg-if 1.0.5",
+ "cpufeatures 0.3.0",
+ "curve25519-dalek-derive",
+ "ed25519",
+ "hashbrown 0.15.5",
+ "rustc_version",
+ "sha2 0.11.0",
+ "subtle",
+]
+
+[[package]]
 name = "solana-ed25519-program"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7095,7 +7112,7 @@ dependencies = [
  "rayon",
  "solana-bloom",
  "solana-clock",
- "solana-ed25519",
+ "solana-ed25519 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "solana-entry",
  "solana-epoch-schedule",
  "solana-hash",
@@ -7285,7 +7302,7 @@ dependencies = [
  "rand 0.9.4",
  "solana-address 2.9.0",
  "solana-derivation-path",
- "solana-ed25519",
+ "solana-ed25519 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "solana-seed-derivable",
  "solana-seed-phrase",
  "solana-signature",
@@ -8507,7 +8524,7 @@ dependencies = [
  "serde",
  "serde-big-array",
  "serde_derive",
- "solana-ed25519",
+ "solana-ed25519 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "solana-sanitize",
  "wincode",
 ]
@@ -11290,3 +11307,13 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "solana-frozen-abi"
+version = "3.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[patch.unused]]
+name = "solana-frozen-abi-macro"
+version = "3.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
