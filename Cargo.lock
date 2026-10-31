@@ -10412,7 +10412,7 @@ checksum = "dcf09694a0fc14e5ffb18f9b7b7c0f15ecb6eac5b5610bf76a1853459d19daf9"
 
 [[package]]
 name = "solana-sbpf"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "byteorder",
  "combine 3.8.1",
@@ -10424,7 +10424,7 @@ dependencies = [
  "rustc-demangle",
  "shuttle",
  "thiserror 2.0.21",
- "winapi",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
