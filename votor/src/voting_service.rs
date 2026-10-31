@@ -1,7 +1,16 @@
 use {
+    crate::events::VoteSent,
+    agave_event_system::{
+        PublisherFactory,
+        event_metadata::{cached_thread_and_process_id, monotonic_timestamp_ns},
+        publisher::Publisher,
+    },
     agave_votor_messages::{
-        certificate::Certificate, consensus_message::VoteMessage,
-        reward_certificate::NUM_SLOTS_FOR_REWARD, vote::Vote, wire::VersionedWireConsensusMessage,
+        certificate::Certificate,
+        consensus_message::VoteMessage,
+        reward_certificate::NUM_SLOTS_FOR_REWARD,
+        vote::{Vote, VoteType},
+        wire::VersionedWireConsensusMessage,
     },
     agave_votor_transport::endpoint::EgressMessage,
     bytes::Bytes,
@@ -310,12 +319,16 @@ impl VotingService {
         egress: mpsc::Sender<EgressMessage>,
         leader_schedule_cache: Arc<LeaderScheduleCache>,
         highest_finalized: Arc<RwLock<Option<ValidatedBlockFinalizationCert>>>,
+        vote_events: Option<PublisherFactory<VoteSent>>,
     ) -> Self {
         let mut standstill_queue = StandstillRefreshQueue::default();
         let mut reward_vote_copies = RewardVoteCopies::default();
         let thread_hdl = Builder::new()
             .name("solVotorVoteSvc".to_string())
             .spawn(move || {
+                let mut vote_events = vote_events
+                    .and_then(|factory| factory.try_create_publisher())
+                    .unwrap_or_else(Publisher::stub);
                 info!("AlpenglowVotingService has started");
                 loop {
                     Self::maybe_handle_standstill_queue(
@@ -323,6 +336,7 @@ impl VotingService {
                         highest_finalized.as_ref(),
                         &cluster_info,
                         &egress,
+                        &mut vote_events,
                     );
                     // The standstill queue is only populated while in standstill.
                     let in_standstill = !standstill_queue.is_empty();
@@ -347,6 +361,7 @@ impl VotingService {
                         &mut standstill_queue,
                         &mut reward_vote_copies,
                         &leader_schedule_cache,
+                        &mut vote_events,
                     );
                 }
                 info!("AlpenglowVotingService has stopped");
@@ -361,6 +376,7 @@ impl VotingService {
         highest_finalized: &RwLock<Option<ValidatedBlockFinalizationCert>>,
         cluster_info: &ClusterInfo,
         egress: &mpsc::Sender<EgressMessage>,
+        vote_events: &mut Publisher<VoteSent>,
     ) {
         if !standstill_queue.should_refresh() {
             return;
@@ -389,7 +405,7 @@ impl VotingService {
                     certificate,
                     cluster_info.my_shred_version(),
                 );
-                Self::broadcast_consensus_message(&message, egress);
+                Self::broadcast_consensus_message(&message, egress, cluster_info, vote_events);
                 num_sent_messages = num_sent_messages.saturating_add(1);
             }
         }
@@ -397,7 +413,7 @@ impl VotingService {
         // Refresh the next messages from the queue while adhering to the budget
         let remaining_budget = STANDSTILL_REFRESH_BATCH_SIZE.saturating_sub(num_sent_messages);
         standstill_queue.for_next_n_messages(remaining_budget, |message| {
-            Self::broadcast_consensus_message(message, egress);
+            Self::broadcast_consensus_message(message, egress, cluster_info, vote_events);
         });
 
         standstill_queue.reset_refresh_timer();
@@ -409,6 +425,8 @@ impl VotingService {
     fn broadcast_consensus_message(
         message: &VersionedWireConsensusMessage,
         egress: &mpsc::Sender<EgressMessage>,
+        cluster_info: &ClusterInfo,
+        vote_events: &mut Publisher<VoteSent>,
     ) -> Option<Bytes> {
         let buf = match wincode::serialize(message) {
             Ok(buf) => Bytes::from(buf),
@@ -418,21 +436,37 @@ impl VotingService {
             }
         };
 
-        Self::send_to_egress(EgressMessage::Broadcast(buf.clone()), egress);
+        if Self::send_to_egress(EgressMessage::Broadcast(buf.clone()), egress)
+            && vote_events.is_enabled()
+            && let Some(vote) = message.vote()
+        {
+            let (tid, pid) = cached_thread_and_process_id();
+            let _ = vote_events.publish(&VoteSent {
+                pid,
+                tid,
+                timestamp_ns: monotonic_timestamp_ns(),
+                identity: cluster_info.id().to_bytes(),
+                slot: vote.slot(),
+                vote_type: VoteType::from(&vote),
+                block_id: vote.block_id().map_or([0; 32], |id| *id.as_bytes()),
+            });
+        }
         Some(buf)
     }
 
-    fn send_to_egress(message: EgressMessage, egress: &mpsc::Sender<EgressMessage>) {
+    fn send_to_egress(message: EgressMessage, egress: &mpsc::Sender<EgressMessage>) -> bool {
         // Drop on full / closed channel: votor consensus tolerates loss, we
         // never want to backpressure into consensus, but will shout loudly.
         match egress.try_send(message) {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(TrySendError::Full(_)) => {
                 error!("alpenglow transport egress channel full; dropping votes/certs!");
+                false
             }
             Err(TrySendError::Closed(_)) => {
                 // this is intentional - we can tear down the transport before votor.
                 warn!("alpenglow egress channel closed; must be shutting down");
+                false
             }
         }
     }
@@ -444,6 +478,7 @@ impl VotingService {
         standstill_queue: &mut StandstillRefreshQueue,
         reward_vote_copies: &mut RewardVoteCopies,
         leader_schedule_cache: &LeaderScheduleCache,
+        vote_events: &mut Publisher<VoteSent>,
     ) {
         match bls_op {
             BLSOp::PushVote { vote } => {
@@ -452,7 +487,9 @@ impl VotingService {
                     Arc::unwrap_or_clone(vote),
                     cluster_info.my_shred_version(),
                 );
-                if let Some(buf) = Self::broadcast_consensus_message(&msg, egress) {
+                if let Some(buf) =
+                    Self::broadcast_consensus_message(&msg, egress, cluster_info, vote_events)
+                {
                     reward_vote_copies.schedule(
                         &vote_kind,
                         &buf,
@@ -467,7 +504,7 @@ impl VotingService {
                         Arc::unwrap_or_clone(certificate),
                         cluster_info.my_shred_version(),
                     );
-                    Self::broadcast_consensus_message(&msg, egress);
+                    Self::broadcast_consensus_message(&msg, egress, cluster_info, vote_events);
                 }
             }
             BLSOp::RefreshVotes { votes } => {
@@ -769,6 +806,7 @@ mod tests {
                 egress,
                 leader_schedule_cache,
                 Arc::new(RwLock::new(None)),
+                None,
             ),
             peer_list_service,
             validator_keypairs,

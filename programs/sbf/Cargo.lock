@@ -82,6 +82,7 @@ name = "agave-bls-sigverify"
 version = "4.5.0"
 dependencies = [
  "agave-bls-cert-verify",
+ "agave-event-system",
  "agave-math-utils",
  "agave-votor-messages",
  "agave-votor-transport",
@@ -461,6 +462,7 @@ name = "agave-votor"
 version = "4.5.0"
 dependencies = [
  "agave-bls-sigverify",
+ "agave-event-system",
  "agave-logger",
  "agave-math-utils",
  "agave-votor-messages",
@@ -518,6 +520,7 @@ dependencies = [
  "solana-signer-store",
  "thiserror 2.0.21",
  "wincode",
+ "wincode-dynamic",
 ]
 
 [[package]]
