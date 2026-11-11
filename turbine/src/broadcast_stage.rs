@@ -689,13 +689,7 @@ pub mod test {
             exit_sender,
             blockstore.clone(),
             bank_forks,
-            StandardBroadcastRun::new(
-                0,
-                votor_event_sender,
-                leader_schedule_cache,
-                None,
-                None,
-            ),
+            StandardBroadcastRun::new(0, votor_event_sender, leader_schedule_cache, None, None),
             None,
         );
 
