@@ -1323,9 +1323,12 @@ impl ReplayStage {
             publishers,
         );
         replay_blockstore_time.stop();
+        let replay_blockstore_us = replay_blockstore_time.as_us();
+        let mut stats = replay_stats.write().unwrap();
+        *stats.replay_blockstore_us.get_or_insert(0) += replay_blockstore_us;
         replay_result.replay_result = Some(blockstore_result);
 
-        (replay_result, Some(replay_blockstore_time.as_us()))
+        (replay_result, Some(replay_blockstore_us))
     }
 
     /// Returns whether `slot_leader` is this validator.

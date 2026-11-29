@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>10xbetter · Slot execution</title>
+    <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div><p class="brand">10xbetter</p><h1>Slot execution</h1><p class="subtitle">Execution duration · milliseconds</p></div>
+        <span id="connection" role="status">Connecting</span>
+      </header>
+      <div class="toolbar">
+        <div class="legend"><span><i class="swatch agave"></i>Agave (A)</span><span><i class="swatch firedancer"></i>Firedancer (F)</span></div>
+        <button id="pause" type="button">Pause</button>
+      </div>
+      <div class="row axis" aria-hidden="true">
+        <span>Slot · newest first</span>
+        <span class="scale"><span>0</span><span>5</span><span>10</span><span>15</span><span>20 ms</span></span>
+        <span class="values">A / F · ms</span>
+      </div>
+      <div id="rows" role="group" aria-label="Live slot durations. Agave is the upper bar; Firedancer is the lower bar. Both lanes use a zero to twenty millisecond scale."></div>
+      <p id="empty">Waiting for a new result.</p>
+      <footer><span id="count">0 results</span><span>Fixed 0–20 ms · › marks longer durations</span></footer>
+      <p id="selection" aria-live="polite">Select a slot to inspect its durations.</p>
+    </main>
+  </body>
+</html>

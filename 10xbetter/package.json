@@ -1,0 +1,15 @@
+{
+  "name": "10xbetter",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.2" },
+  "scripts": {
+    "start": "node netlify/server/index.mjs",
+    "forward": "node forward.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@netlify/server": "0.1.6",
+    "ws": "8.22.2"
+  }
+}

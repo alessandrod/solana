@@ -1,0 +1,15 @@
+[Unit]
+Description=Firedancer live slot timing publisher
+After=network-online.target firedancer.service
+Wants=network-online.target
+
+[Service]
+User=sol
+WorkingDirectory=/home/sol/10xbetter
+EnvironmentFile=/home/sol/fd/10xbetter.env
+ExecStart=/home/sol/.local/bin/node /home/sol/10xbetter/forward.mjs --client firedancer --log /home/sol/logs/firedancer.log --url https://10xbetter.netlify.app
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

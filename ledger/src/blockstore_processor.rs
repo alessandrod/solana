@@ -922,16 +922,22 @@ impl ThreadExecuteTimings {
 }
 
 #[derive(Default)]
-pub struct ReplaySlotStats(ConfirmationTiming);
+pub struct ReplaySlotStats {
+    confirmation_timing: ConfirmationTiming,
+    /// Accumulated wall-clock time in blockstore replay, in microseconds. Excludes waits between
+    /// replay calls. Bank completion time is added when reporting. None if blockstore replay was
+    /// skipped.
+    pub replay_blockstore_us: Option<u64>,
+}
 impl std::ops::Deref for ReplaySlotStats {
     type Target = ConfirmationTiming;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.confirmation_timing
     }
 }
 impl std::ops::DerefMut for ReplaySlotStats {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.confirmation_timing
     }
 }
 
@@ -960,6 +966,9 @@ impl ReplaySlotStats {
         } else {
             Some(self.batch_execute.wall_clock_us.0 as i64)
         };
+        let replay_us = self
+            .replay_blockstore_us
+            .map(|us| (us + bank_complete_time_us) as i64);
 
         lazy! {
             datapoint_info!(
@@ -983,6 +992,7 @@ impl ReplaySlotStats {
                 ),
                 (confirmation_elapsed, self.confirmation_elapsed as i64, i64),
                 (replay_elapsed, self.replay_elapsed as i64, i64),
+                ("replay_us", replay_us, Option<i64>),
                 ("execute_batches_us", execute_batches_us, Option<i64>),
                 ("num_bank_switches", self.num_bank_switches as i64, i64),
                 (
@@ -1412,17 +1422,23 @@ impl AsyncVerificationProgress {
             return Ok(());
         }
         let sender = self.sender.clone();
-        self.send_jobs(worker_pool, entries, item_count, move |range, entries| {
-            VerificationJob::Poh(PohVerificationJob {
-                entries,
-                range,
-                start_hash,
-                slot,
-                bank_id,
-                starting_entry_index,
-                result_sender: sender.clone(),
-            })
-        })
+        self.send_jobs(
+            worker_pool,
+            entries,
+            item_count,
+            1,
+            move |range, entries| {
+                VerificationJob::Poh(PohVerificationJob {
+                    entries,
+                    range,
+                    start_hash,
+                    slot,
+                    bank_id,
+                    starting_entry_index,
+                    result_sender: sender.clone(),
+                })
+            },
+        )
     }
 
     fn spawn_signature_verification(
@@ -1433,15 +1449,21 @@ impl AsyncVerificationProgress {
         bank_id: BankId,
         starting_transaction_index: usize,
     ) -> result::Result<(), BlockstoreProcessorError> {
+        const MIN_TRANSACTIONS_PER_JOB: usize = 16;
+
         let item_count = signatures.len();
         if item_count == 0 {
             return Ok(());
         }
+        let job_count = (item_count / MIN_TRANSACTIONS_PER_JOB)
+            .max(1)
+            .min(worker_pool.inner.num_workers());
         let sender = self.sender.clone();
         self.send_jobs(
             worker_pool,
             signatures,
             item_count,
+            job_count,
             move |range, signatures| {
                 VerificationJob::Signatures(SignaturesVerificationJob {
                     signatures,
@@ -1460,10 +1482,10 @@ impl AsyncVerificationProgress {
         worker_pool: &ReplayVerificationWorkerPool,
         data: T,
         item_count: usize,
+        job_count: usize,
         create_job: impl Fn(Range<usize>, Arc<VerificationBatch<T>>) -> VerificationJob,
     ) -> result::Result<(), BlockstoreProcessorError> {
         debug_assert!(item_count > 0);
-        let job_count = worker_pool.inner.num_workers().min(item_count);
         let result_capacity = self.sender.capacity().unwrap();
         assert!(
             self.pending_jobs <= result_capacity,
@@ -5309,6 +5331,45 @@ pub mod tests {
         );
     }
 
+    #[test_case(false; "valid")]
+    #[test_case(true; "invalid_last_entry")]
+    fn test_poh_verification_single_job(invalid_last_entry: bool) {
+        let num_workers = 4;
+        let worker_pool = ReplayVerificationWorkerPool::with_capacity(
+            NonZeroUsize::new(num_workers).unwrap(),
+            num_workers,
+            None,
+        );
+        let mut progress = AsyncVerificationProgress::new(num_workers);
+        let start_hash = Hash::new_unique();
+        let mut entries = entry::entries_to_verification_data(&create_ticks(
+            (num_workers + 1) as u64,
+            1,
+            start_hash,
+        ));
+        if invalid_last_entry {
+            entries.last_mut().unwrap().hash = Hash::new_unique();
+        }
+
+        progress
+            .spawn_poh_verification(&worker_pool, entries, start_hash, 0, BankId::default(), 0)
+            .unwrap();
+        assert_eq!(progress.pending_jobs, 1);
+
+        let result = progress.wait_for_all_results();
+        if invalid_last_entry {
+            assert_matches!(
+                result,
+                Err(BlockstoreProcessorError::InvalidBlock(
+                    BlockError::InvalidEntryHash
+                ))
+            );
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(progress.pending_jobs, 0);
+    }
+
     #[test]
     fn test_verification_workers_small_capacity() {
         let num_workers = 2;
@@ -5344,26 +5405,30 @@ pub mod tests {
         assert_eq!(progress.pending_jobs, 0);
     }
 
-    #[test]
-    fn test_verification_workers_max_results() {
+    #[test_case(1, 1, false; "single_transaction")]
+    #[test_case(16, 1, false; "minimum_job_size")]
+    #[test_case(31, 1, false; "below_two_jobs")]
+    #[test_case(32, 2, false; "two_jobs")]
+    #[test_case(33, 2, false; "uneven_split")]
+    #[test_case(80, 4, false; "worker_limit")]
+    #[test_case(33, 2, true; "invalid_last_signature")]
+    fn test_verification_workers_max_results(
+        num_items: usize,
+        signature_jobs: usize,
+        invalid_last_signature: bool,
+    ) {
         let num_workers = 4;
         // ideally we'd use MAX_FEC_SETS_PER_SLOT here, but CI is too slow to be true
         let fake_max_fec_sets_per_slot = 10usize;
+        let jobs_per_batch = signature_jobs + 1;
         let job_capacity = fake_max_fec_sets_per_slot
-            // poh + signature verification
-            .checked_mul(2)
-            .unwrap()
-            // each poh/signature batch can be split into multiple jobs, at most 1 for each worker
-            .checked_mul(num_workers)
+            .checked_mul(jobs_per_batch)
             .expect("verification job queue capacity overflow");
         let worker_pool = ReplayVerificationWorkerPool::with_capacity(
             NonZeroUsize::new(num_workers).unwrap(),
             job_capacity,
             None,
         );
-
-        // make sure that each batch generates work for each worker
-        let num_items = num_workers + 1;
 
         let start_hash = Hash::new_unique();
         let verification_entries =
@@ -5374,7 +5439,11 @@ pub mod tests {
             1,
             Hash::new_unique(),
         );
-        let entry = Entry::new(&Hash::new_unique(), 1, vec![transaction; num_items]);
+        let mut transactions = vec![transaction; num_items];
+        if invalid_last_signature {
+            transactions.last_mut().unwrap().signatures[0] = solana_signature::Signature::default();
+        }
+        let entry = Entry::new(&Hash::new_unique(), 1, transactions);
 
         // Simulate two parallel banks. This tests that we make progress even when the number of
         // jobs exceeds the capacity of the pool.
@@ -5385,7 +5454,7 @@ pub mod tests {
         ];
 
         // simulate full slots
-        for _ in 0..fake_max_fec_sets_per_slot {
+        for batch_index in 0..fake_max_fec_sets_per_slot {
             for (slot, progress) in progresses.iter_mut().enumerate() {
                 let slot = slot as Slot;
                 progress
@@ -5429,6 +5498,7 @@ pub mod tests {
                         0,
                     )
                     .unwrap();
+                assert_eq!(progress.pending_jobs, (batch_index + 1) * jobs_per_batch);
             }
         }
 
@@ -5449,7 +5519,18 @@ pub mod tests {
             .map(|progress| progress.receiver.len());
 
         for progress in &mut progresses {
-            progress.wait_for_all_results().unwrap();
+            let result = progress.wait_for_all_results();
+            if invalid_last_signature {
+                assert_matches!(
+                    result,
+                    Err(BlockstoreProcessorError::InvalidTransaction(
+                        TransactionError::SignatureFailure
+                    ))
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(progress.pending_jobs, 0);
         }
         assert_eq!(
             result_counts, [expected_results; 2],

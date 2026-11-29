@@ -145,11 +145,13 @@ dependencies = [
  "solana-loader-v3-interface",
  "solana-message",
  "solana-packet",
+ "solana-program-runtime",
  "solana-pubkey 4.4.0",
  "solana-rent",
  "solana-runtime",
  "solana-runtime-transaction",
  "solana-sanitize",
+ "solana-sbpf",
  "solana-sdk-ids",
  "solana-signature",
  "solana-signer",
@@ -158,7 +160,9 @@ dependencies = [
  "solana-stake-history",
  "solana-stake-interface",
  "solana-svm",
+ "solana-svm-log-collector",
  "solana-svm-timings",
+ "solana-svm-transaction",
  "solana-system-transaction",
  "solana-sysvar",
  "solana-sysvar-id",
@@ -8086,8 +8090,6 @@ checksum = "dcf09694a0fc14e5ffb18f9b7b7c0f15ecb6eac5b5610bf76a1853459d19daf9"
 [[package]]
 name = "solana-sbpf"
 version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05a2cb47f2fb18caa76f789e5dffd84bef5d3995152edc21f3c19033c13c3efb"
 dependencies = [
  "byteorder",
  "combine 3.8.1",
@@ -8095,6 +8097,7 @@ dependencies = [
  "hash32",
  "libc",
  "log",
+ "qualifier_attr",
  "rand 0.8.6",
  "rustc-demangle",
  "thiserror 2.0.21",

@@ -1,0 +1,572 @@
+--- a/src/discof/replay/fd_sched.c
++++ b/src/discof/replay/fd_sched.c
+@@ -231,12 +231,14 @@
+   int update_parent_seen;
+   int footer_seen;
+   int alpentick_seen;
++  ulong replay_ticks;
++  long  replay_begin_tick;
+ };
+ typedef struct fd_sched_block fd_sched_block_t;
+ 
+ FD_STATIC_ASSERT( sizeof(fd_sched_mblk_t)==120UL, fd_sched_mblk );
+ FD_STATIC_ASSERT( sizeof(fd_sched_txn_info_t)==192UL, fd_sched_txn_info );
+-FD_STATIC_ASSERT( sizeof(fd_sched_block_t)==75840UL, fd_sched_block );
++FD_STATIC_ASSERT( sizeof(fd_sched_block_t)==75872UL, fd_sched_block );
+ FD_STATIC_ASSERT( sizeof(fd_hash_t)==sizeof(((fd_microblock_hdr_t *)0)->hash), unexpected poh hash size );
+ 
+ 
+@@ -342,6 +344,7 @@
+   fd_sched_block_t *    block_pool; /* Just a flat array. */
+   ulong                 block_pool_popcnt;
+   ulong *               ref_q;
++  ulong                 replay_input_bank_idx;
+ };
+ typedef struct fd_sched fd_sched_t;
+ 
+@@ -849,6 +852,7 @@
+   sched->root_idx               = ULONG_MAX;
+   sched->active_bank_idx        = ULONG_MAX;
+   sched->last_active_bank_idx   = ULONG_MAX;
++  sched->replay_input_bank_idx  = ULONG_MAX;
+   sched->staged_bitset          = 0UL;
+   sched->staged_popcnt_wmk      = 0UL;
+ 
+@@ -992,6 +996,7 @@
+ FD_WARN_UNUSED int
+ fd_sched_fec_ingest( fd_sched_t *     sched,
+                      fd_sched_fec_t * fec ) {
++  long replay_begin_tick = fec->replay_begin_tick ? fec->replay_begin_tick : fd_tickcount();
+   FD_TEST( sched->canary==FD_SCHED_MAGIC );
+   FD_TEST( fec->bank_idx<sched->block_cnt_max );
+   FD_TEST( fec->parent_bank_idx<sched->block_cnt_max );
+@@ -1123,6 +1128,8 @@
+     return 1;
+   }
+ 
++  fd_sched_block_replay_begin( sched, fec->bank_idx, replay_begin_tick );
++
+   if( FD_UNLIKELY( !block->in_rdisp ) ) {
+     /* Invariant: block must be in the dispatcher at this point. */
+     sched->print_buf_sz = 0UL;
+@@ -1188,7 +1195,7 @@
+     FD_LOG_INFO(( "bad block: UNPARSEABLE_CONTENT, fec_buf_sz %u, fec->data_sz %u, slot %lu, parent slot %lu", block->fec_buf_sz, fec->fec->data_sz, fec->slot, fec->parent_slot ));
+     handle_bad_block( sched, block, FD_SCHED_DEAD_REASON_UNPARSEABLE_CONTENT );
+     sched->metrics->bytes_dropped_cnt += fec->fec->data_sz;
+-    return 0;
++    goto fail;
+   }
+ 
+   /* Append the new FEC set to the end of the buffer. */
+@@ -1234,7 +1241,7 @@
+   if( FD_UNLIKELY( err!=FD_SCHED_DEAD_REASON_NONE ) ) {
+     handle_bad_block( sched, block, err );
+     sched->metrics->bytes_dropped_cnt += block->fec_buf_sz-block->fec_buf_soff;
+-    return 0;
++    goto fail;
+   }
+ 
+   if( FD_UNLIKELY( (fec->is_last_in_batch||fec->is_last_in_block) && (block->txns_rem||block->mblks_rem||block->fec_eob) ) ) {
+@@ -1246,7 +1253,7 @@
+        should be no go around for a last-in-batch FEC. */
+     FD_LOG_INFO(( "bad block: SHORT_BLOCK, bytes_rem %u, txns_rem %lu, mblks_rem %lu, fec_eob %d, slot %lu, parent slot %lu", block->fec_buf_sz-block->fec_buf_soff, block->txns_rem, block->mblks_rem, block->fec_eob, block->slot, block->parent_slot ));
+     handle_bad_block( sched, block, FD_SCHED_DEAD_REASON_SHORT_BLOCK );
+-    return 0;
++    goto fail;
+   }
+ 
+   if( FD_UNLIKELY( block->fec_eos && !block->last_mblk_is_tick ) ) {
+@@ -1260,14 +1267,14 @@
+        else. */
+     FD_LOG_INFO(( "bad block: TRAILING_ENTRY, slot %lu, parent slot %lu, mblk_cnt %u", block->slot, block->parent_slot, block->mblk_cnt ));
+     handle_bad_block( sched, block, FD_SCHED_DEAD_REASON_TRAILING_ENTRY );
+-    return 0;
++    goto fail;
+   }
+ 
+   if( FD_UNLIKELY( block->fec_eos && sched->is_alpenglow ) ) {
+     int dead_reason = ag_on_final( block );
+     if( FD_UNLIKELY( dead_reason!=FD_SCHED_DEAD_REASON_NONE ) ) {
+       handle_bad_block( sched, block, dead_reason );
+-      return 0;
++      goto fail;
+     }
+   }
+ 
+@@ -1283,7 +1290,7 @@
+   while( (mixin_res=maybe_mixin( sched, block )) ) {
+     if( FD_UNLIKELY( mixin_res==-1 ) ) {
+       handle_bad_block( sched, block, FD_SCHED_DEAD_REASON_ENTRY_HASH_MISMATCH_INGEST );
+-      return 0;
++      goto fail;
+     }
+     FD_TEST( mixin_res==1||mixin_res==2 );
+   }
+@@ -1291,7 +1298,12 @@
+   /* Check if we need to set the active block. */
+   check_or_set_active_block( sched );
+ 
++  fd_sched_block_replay_end( sched, fec->bank_idx );
+   return 1;
++
++fail:
++  fd_sched_block_replay_end( sched, fec->bank_idx );
++  return 0;
+ }
+ 
+ ulong
+@@ -2107,6 +2119,51 @@
+   return sched->print_buf;
+ }
+ 
++void
++fd_sched_block_replay_begin( fd_sched_t * sched, ulong bank_idx, long now ) {
++  fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
++  if( block->replay_begin_tick==LONG_MAX ) block->replay_begin_tick = now;
++}
++
++void
++fd_sched_block_replay_end( fd_sched_t * sched, ulong bank_idx ) {
++  fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
++  FD_TEST( block->replay_begin_tick!=LONG_MAX );
++  /* Workers are hidden only while input is unavailable.  A queued FEC
++     blocked on scheduler capacity/pacing also exposes worker time, even
++     before the final FEC has been ingested. */
++  int draining = (block->fec_eos || sched->replay_input_bank_idx==bank_idx) && block->block_start_done &&
++                 sched->active_bank_idx==bank_idx && !block->dying && !block_is_done( block );
++  if( !draining ) {
++    block->replay_ticks += (ulong)(fd_tickcount()-block->replay_begin_tick);
++    block->replay_begin_tick = LONG_MAX;
++  }
++}
++
++void
++fd_sched_replay_input_pending( fd_sched_t * sched, ulong bank_idx ) {
++  ulong previous = sched->replay_input_bank_idx;
++  if( previous==bank_idx ) return;
++  sched->replay_input_bank_idx = bank_idx;
++  if( previous!=ULONG_MAX && block_pool_ele( sched, previous )->replay_begin_tick!=LONG_MAX ) {
++    fd_sched_block_replay_end( sched, previous );
++  }
++  if( bank_idx!=ULONG_MAX && sched->active_bank_idx==bank_idx ) {
++    fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
++    if( block->block_start_done && !block->dying && !block_is_done( block ) ) {
++      fd_sched_block_replay_begin( sched, bank_idx, fd_tickcount() );
++    }
++  }
++}
++
++ulong
++fd_sched_block_replay_ticks( fd_sched_t * sched, ulong bank_idx ) {
++  fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
++  ulong ticks = block->replay_ticks;
++  if( block->replay_begin_tick!=LONG_MAX ) ticks += (ulong)(fd_tickcount()-block->replay_begin_tick);
++  return ticks;
++}
++
+ void * fd_sched_leave ( fd_sched_t * sched ) { return sched; }
+ void * fd_sched_delete( void * mem         ) { return   mem; }
+ 
+@@ -2121,6 +2178,8 @@
+   FD_TEST( !block->in_sched );
+   sched->block_pool_popcnt++;
+ 
++  block->replay_ticks                = 0UL;
++  block->replay_begin_tick           = LONG_MAX;
+   block->txn_parsed_cnt              = 0U;
+   block->txn_exec_in_flight_cnt      = 0U;
+   block->txn_exec_done_cnt           = 0U;
+--- a/src/discof/replay/fd_sched.h
++++ b/src/discof/replay/fd_sched.h
+@@ -87,6 +87,7 @@
+   uint             is_last_in_block:1;  /* Set if this is the last FEC set in the block. */
+   uint             is_first_in_block:1; /* Set if this is the first FEC set in the block.  Bank should increment refcnt for sched if such a FEC set has been ingested by sched. */
+   long             completed_ns;        /* Network arrival (wallclock ns) of the shred that completed this FEC set; 0 if unavailable. */
++  long             replay_begin_tick;   /* Start of caller FEC processing, including store access; 0 starts timing at ingest. */
+ 
+   fd_sched_alut_ctx_t alut_ctx[ 1 ];
+ };
+@@ -194,6 +195,7 @@
+ struct fd_sched_task {
+   ulong task_type; /* Set to one of the task types defined above. */
+   union {
++    ulong                   bank_idx; /* Common first field of every task. */
+     fd_sched_block_start_t   block_start[ 1 ];
+     fd_sched_block_end_t     block_end[ 1 ];
+     fd_sched_txn_exec_t      txn_exec[ 1 ];
+@@ -342,6 +344,28 @@
+ int
+ fd_sched_block_start_pending( fd_sched_t * sched );
+ 
++/* Charge foreground replay handlers to a bank.  begin takes the tick
++   sampled before the handler (including dispatch/ingest).  end keeps the
++   timer running while the active bank has all input, or queued input is
++   blocked on replay, and workers are draining or the bank is finalizing.  Repeated begin calls during that drain do not
++   count overlapping time twice. */
++void
++fd_sched_block_replay_begin( fd_sched_t * sched, ulong bank_idx, long now );
++
++void
++fd_sched_block_replay_end( fd_sched_t * sched, ulong bank_idx );
++
++/* Identify the bank of the next queued FEC while it waits for replay.
++   Use ULONG_MAX when that FEC is consumed or no input is ready.  Only
++   the active bank is charged; waiting behind another fork is excluded. */
++void
++fd_sched_replay_input_pending( fd_sched_t * sched, ulong bank_idx );
++
++/* Replay handler wall time plus exposed worker waits, in CPU ticks.
++   Includes the current handler/drain if one is running. */
++ulong
++fd_sched_block_replay_ticks( fd_sched_t * sched, ulong bank_idx );
++
+ /* fd_sched_cert_dispatch claims up to cnt idle exec tiles for footer
+    cert verify tasks of the active block, whose BLOCK_END is signaled
+    and not done yet.  Returns the claimed tiles (bit i for tile i).
+--- a/src/discof/replay/fd_replay_tile.c
++++ b/src/discof/replay/fd_replay_tile.c
+@@ -1286,6 +1286,12 @@
+                  bank->first_transaction_scheduled_nanos - bank->preparation_begin_nanos,
+                  bank->last_transaction_finished_nanos - bank->first_transaction_scheduled_nanos,
+                  bank->block_completed_nanos - bank->last_transaction_finished_nanos ));
++
++  if( FD_LIKELY( !is_initial && !is_leader ) ) {
++    ulong replay_ticks = fd_sched_block_replay_ticks( ctx->sched, bank->idx );
++    ulong replay_us = (ulong)((double)replay_ticks / ctx->tick_per_ns / 1000.0);
++    FD_LOG_INFO(( "datapoint: firedancer-replay-slot-stats slot=%lui replay_us=%lui", slot, replay_us ));
++  }
+ 
+   publish_replay_out( ctx, stem, REPLAY_SIG_SLOT_COMPLETED, sizeof(fd_replay_slot_completed_t) );
+ 
+@@ -3116,12 +3122,14 @@
+      pending root.  Nothing of the block dispatches before its start. */
+   if( FD_UNLIKELY( fd_sched_block_start_pending( ctx->sched ) && fd_accdb_cmd_pending( ctx->accdb ) ) ) return 0;
+ 
++  long replay_begin_tick = fd_tickcount();
+   int charge_busy = 0;
+   fd_sched_task_t task[ 1 ];
+   if( FD_UNLIKELY( !fd_sched_task_next_ready( ctx->sched, task ) ) ) {
+     return charge_busy; /* Nothing to execute or do. */
+   }
+ 
++  fd_sched_block_replay_begin( ctx->sched, task->bank_idx, replay_begin_tick );
+   charge_busy = 1;
+ 
+   switch( task->task_type ) {
+@@ -3157,6 +3165,7 @@
+     }
+   }
+ 
++  fd_sched_block_replay_end( ctx->sched, task->bank_idx );
+   return charge_busy;
+ }
+ 
+@@ -3580,6 +3589,7 @@
+ 
+   sched_fec->data              = data_view->data;
+   sched_fec->completed_ns      = (long)reasm_fec->fec_completed_ts_nanos;
++  sched_fec->replay_begin_tick = work;
+   sched_fec->alut_ctx->fork_id = fd_banks_bank_query( ctx->banks, ctx->published_root_bank_idx )->accdb_fork_id;
+   sched_fec->alut_ctx->accdb   = ctx->accdb;
+   sched_fec->alut_ctx->els     = ctx->published_root_slot;
+@@ -3591,6 +3601,7 @@
+   }
+ 
+   int ingested = fd_sched_fec_ingest( ctx->sched, sched_fec );
++  fd_sched_block_replay_begin( ctx->sched, sched_fec->bank_idx, fd_tickcount() );
+   fd_store_fec_data_view_release( ctx->store, data_view );
+ 
+   if( FD_UNLIKELY( !ingested ) ) {
+@@ -3598,10 +3609,12 @@
+     int ar = dr==FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD ? FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_PRUNED
+                                                                : FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED;
+     mark_bank_dead( ctx, stem, sched_fec->bank_idx, dr, ar, NULL );
++    fd_sched_block_replay_end( ctx->sched, sched_fec->bank_idx );
+     return 1;
+   }
+ 
+   fd_histf_sample( ctx->metrics.store_query_work, (ulong)( fd_tickcount() - work ) );
++  fd_sched_block_replay_end( ctx->sched, sched_fec->bank_idx );
+   return 0;
+ }
+ 
+@@ -4107,9 +4120,19 @@
+     return 1;
+   }
+ 
++  ulong pending_bank_idx = ULONG_MAX;
++  fd_reasm_fec_t * ready_fec = fd_reasm_peek( ctx->reasm );
++  if( ready_fec && !ready_fec->is_leader && ready_fec->fec_set_idx ) {
++    fd_reasm_fec_t * parent = fd_reasm_parent( ctx->reasm, ready_fec );
++    fd_bank_t * bank = parent->bank_idx==UINT_MAX ? NULL : fd_banks_bank_query( ctx->banks, parent->bank_idx );
++    if( bank && bank->bank_seq==parent->bank_seq ) pending_bank_idx = parent->bank_idx;
++  }
++  fd_sched_replay_input_pending( ctx->sched, pending_bank_idx );
++
+   int evict_banks = 0;
+   if( FD_LIKELY( (ctx->execrp_idle_cnt>=2UL*ctx->in_cnt || ctx->is_leader || fd_reasm_free( ctx->reasm )<=1UL) &&
+                  can_process_fec( ctx, &evict_banks ) ) ) {
++    fd_sched_replay_input_pending( ctx->sched, ULONG_MAX );
+     fd_reasm_fec_t * fec = fd_reasm_pop( ctx->reasm );
+     process_fec_set( ctx, stem, fec );
+     ctx->execrp_idle_cnt = 0UL;
+@@ -4260,6 +4283,7 @@
+                         fd_execrp_task_done_msg_t * msg,
+                         ulong                       sig ) {
+ 
++  fd_sched_block_replay_begin( ctx->sched, msg->bank_idx, fd_tickcount() );
+   ulong exec_tile_idx = sig&0xFFFFFFFFUL;
+ 
+   fd_bank_t * bank = fd_banks_bank_query( ctx->banks, msg->bank_idx );
+@@ -4394,6 +4418,8 @@
+     default: FD_LOG_CRIT(( "unexpected sig 0x%lx", sig ));
+   }
+ 
++  fd_sched_block_replay_end( ctx->sched, msg->bank_idx );
++
+   /* Reference counter just decreased, and an exec tile just got freed
+      up.  If there's a need to be more aggressively pruning, we could
+      check here if more slots just became publishable and publish.  Not
+@@ -4563,6 +4589,7 @@
+ process_rotor_fec( fd_replay_tile_t      * ctx,
+                    fd_stem_context_t     * stem,
+                    fd_rotor_replay_fec_t * fec ) {
++  long replay_begin_tick = fd_tickcount();
+   if( FD_LIKELY( fec->metrics.highest_fec_complete_slot && ( ctx->catch_up_max_fec_slot==ULONG_MAX || fec->metrics.highest_fec_complete_slot>ctx->catch_up_max_fec_slot ) ) ) {
+     ctx->catch_up_max_fec_slot = fec->metrics.highest_fec_complete_slot;
+     ctx->catch_up_tip_advance_cnt++;
+@@ -4716,6 +4743,7 @@
+   sched_fec->alut_ctx->accdb   = ctx->accdb;
+   sched_fec->alut_ctx->els     = ctx->published_root_slot;
+   sched_fec->completed_ns      = fec->metrics.fec_completed_ts_nanos;
++  sched_fec->replay_begin_tick = replay_begin_tick;
+ 
+   if( sched_fec->is_first_in_block ) {
+     bank->refcnt++;
+@@ -4723,6 +4751,7 @@
+   }
+ 
+   int ingested = fd_sched_fec_ingest( ctx->sched, sched_fec );
++  fd_sched_block_replay_begin( ctx->sched, sched_fec->bank_idx, fd_tickcount() );
+   fd_store_fec_data_view_release( ctx->store, data_view );
+ 
+   if( FD_UNLIKELY( !ingested ) ) {
+@@ -4730,11 +4759,13 @@
+     int ar = dr==FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD ? FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_PRUNED
+                                                                : FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED;
+     mark_bank_dead( ctx, stem, sched_fec->bank_idx, dr, ar, NULL );
++    fd_sched_block_replay_end( ctx->sched, sched_fec->bank_idx );
+     return;
+   }
+ 
+   fd_histf_sample( ctx->metrics.store_query_work, (ulong)( fd_tickcount() - work ) );
+   ctx->execrp_idle_cnt = 0UL;
++  fd_sched_block_replay_end( ctx->sched, sched_fec->bank_idx );
+   return;
+ }
+ 
+@@ -5320,6 +5351,13 @@
+       /* process rotor incoming FECs. 1 to keep frag for retry, returning 0 consumes it. */
+ 
+       fd_rotor_replay_fec_t * fec = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
++      ulong pending_bank_idx = ULONG_MAX;
++      if( !fec->is_leader && fec->fec_set_idx ) {
++        ag_block_id_t key = fec->known_id ? ag_block_id( fec->slot, fec->block_id.uc ) : (ag_block_id_t){ .slot = fec->slot };
++        fd_block_id_ele_t * ele = live_block_id_ele( ctx, fd_ag_block_id_map_ele_query( ctx->ag_block_id_map, &key, NULL, ctx->block_id_arr ) );
++        if( ele ) pending_bank_idx = fd_block_id_ele_get_idx( ctx->block_id_arr, ele );
++      }
++      fd_sched_replay_input_pending( ctx->sched, pending_bank_idx );
+       if( FD_UNLIKELY( !( ctx->execrp_idle_cnt>=2UL*ctx->in_cnt || ctx->is_leader ) ) ) return 1; /* pace behind exec notifications, retry */
+ 
+       int evict_banks = 0;
+@@ -5339,21 +5377,29 @@
+         if( FD_LIKELY( res==PROCESS_FEC_OK ) ) {
+           ctx->drain_rotor_fecs = 0; /* chain re-established, resume */
+         }
+-        else if( res!=PROCESS_FEC_WAIT ) return 0; /* swallow DROPs/SKIPs, do evict_banks if needed */
++        else if( res!=PROCESS_FEC_WAIT ) {
++          fd_sched_replay_input_pending( ctx->sched, ULONG_MAX );
++          return 0;
++        } /* swallow DROPs/SKIPs, do evict_banks if needed */
+       }
+ 
+       switch( res ) {
+         case PROCESS_FEC_OK: {
++          fd_sched_replay_input_pending( ctx->sched, ULONG_MAX );
+           process_rotor_fec( ctx, stem, fec );
+           return 0;
+         }
+         case PROCESS_FEC_DROP: {
++          fd_sched_replay_input_pending( ctx->sched, ULONG_MAX );
+           /* enter drain state */
+           ctx->drain_rotor_fecs = 1;
+           publish_replay_out( ctx, stem, REPLAY_SIG_MISSING_FEC, 0 );
+           return 0;
+         }
+-        case PROCESS_FEC_SKIP: { return 0; }
++        case PROCESS_FEC_SKIP: {
++          fd_sched_replay_input_pending( ctx->sched, ULONG_MAX );
++          return 0;
++        }
+         case PROCESS_FEC_WAIT: {
+           /* queue an eviction, then retry the frag. */
+           if( FD_UNLIKELY( evict_banks ) ) {
+--- a/src/discof/replay/test_sched.c
++++ b/src/discof/replay/test_sched.c
+@@ -17,10 +17,10 @@
+ test_sched_footprint( void ) {
+   /* Retain the savings from compact shred lengths and 4992-byte
+      transactions under the default scheduler sizing. */
+-  FD_TEST( fd_sched_footprint( 65536UL, 2048UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT )==1761648896UL );
++  FD_TEST( fd_sched_footprint( 65536UL, 2048UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT )==1761714432UL );
+   /* Only the shred length array scales with the shred limit. */
+-  FD_TEST( fd_sched_footprint( 65536UL, 2048UL, 4UL*FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT )==1761648896UL+2048UL*3UL*FD_SHRED_BLK_MAX*sizeof(ushort) );
+-  FD_TEST( fd_sched_footprint( 65536UL, 2048UL, FD_SHRED_BLK_MAX, 5UL*FD_MAX_TXN_PER_SLOT )==1761648896UL );
++  FD_TEST( fd_sched_footprint( 65536UL, 2048UL, 4UL*FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT )==1761714432UL+2048UL*3UL*FD_SHRED_BLK_MAX*sizeof(ushort) );
++  FD_TEST( fd_sched_footprint( 65536UL, 2048UL, FD_SHRED_BLK_MAX, 5UL*FD_MAX_TXN_PER_SLOT )==1761714432UL );
+   FD_TEST( !fd_sched_footprint( 65536UL, 2048UL, 0UL, FD_MAX_TXN_PER_SLOT ) );
+   FD_TEST( !fd_sched_footprint( 65536UL, 2048UL, FD_SHRED_BLK_MAX, 0UL ) );
+ }
+@@ -97,6 +97,121 @@
+   uchar instr_acct = 0U;
+   uchar instr_data = 0x5aU;
+   return fd_txn_add_instr( meta, payload, 1U, &instr_acct, 1UL, &instr_data, 1UL );
++}
++
++/* The first worker runs while another FEC is still missing.  Its wait
++   is hidden.  After the last FEC, waiting for the worker delays completion
++   and must be charged.  Exercise the real parser and PoH task lifecycle. */
++static void
++run_replay_timing_case( void ) {
++  ulong footprint = fd_sched_footprint( FD_SCHED_MIN_DEPTH, 4UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT );
++  void * mem = aligned_alloc( fd_sched_align(), footprint );
++  FD_TEST( mem );
++  fd_rng_t rng[ 1 ]; fd_rng_join( fd_rng_new( rng, 0U, 0UL ) );
++  fd_sched_t * sched = fd_sched_join( fd_sched_new( mem, rng, FD_SCHED_MIN_DEPTH, 4UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT, TEST_EXEC_CNT, 0 ) );
++  FD_TEST( sched );
++  fd_sched_block_add_done( sched, 1UL, ULONG_MAX, TEST_ROOT_SLOT );
++
++  fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x4c9a3b57e8026d1fUL );
++  uchar encoded[ sizeof(ulong)+2UL*sizeof(fd_microblock_hdr_t) ];
++  ulong encoded_sz;
++  ulong hashcnt[ 2 ] = { 1UL, 1UL };
++  encode_tick_block( encoded, &encoded_sz, start_poh, hashcnt, 2UL );
++  fd_store_fec_t store[ 1 ] __attribute__((aligned(alignof(fd_store_fec_t))));
++  fd_memset( store, 0, sizeof(fd_store_fec_t) );
++  store->data_sz = sizeof(ulong)+sizeof(fd_microblock_hdr_t);
++  store->shred_sz[ 0 ] = (ushort)store->data_sz;
++  fd_sched_fec_t fec[ 1 ] = {{
++    .bank_idx = 2UL, .parent_bank_idx = 1UL,
++    .slot = TEST_ROOT_SLOT+1UL, .parent_slot = TEST_ROOT_SLOT,
++    .fec = store, .data = encoded, .shred_cnt = 1U, .is_first_in_block = 1U
++  }};
++  fec->replay_begin_tick = fd_tickcount();
++  fd_log_sleep( 1000000L ); /* Caller-side store access is part of replay. */
++  long ingest_tick = fd_tickcount();
++  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
++  FD_TEST( fd_sched_block_replay_ticks( sched, 2UL )>=(ulong)(ingest_tick-fec->replay_begin_tick) );
++  fec->replay_begin_tick = 0L;
++  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+2UL, 1UL, start_poh );
++  ulong ticks = fd_sched_block_replay_ticks( sched, 2UL );
++  FD_TEST( ticks>0UL ); /* Parsing is charged even before activation. */
++  fd_log_sleep( 1000000L );
++  FD_TEST( fd_sched_block_replay_ticks( sched, 2UL )==ticks );
++
++  fd_sched_task_t task[ 1 ];
++  FD_TEST( fd_sched_task_next_ready( sched, task ) );
++  FD_TEST( task->task_type==FD_SCHED_TT_BLOCK_START && task->bank_idx==2UL );
++  fd_sched_block_replay_begin( sched, 2UL, fd_tickcount() );
++  fd_log_sleep( 1000000L );
++  FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_BLOCK_START, ULONG_MAX, ULONG_MAX, NULL ) );
++  fd_sched_block_replay_end( sched, 2UL );
++  FD_TEST( fd_sched_block_replay_ticks( sched, 2UL )>ticks );
++
++  for( ulong i=0UL; i<2UL; i++ ) {
++    long before = fd_tickcount();
++    FD_TEST( fd_sched_task_next_ready( sched, task ) );
++    FD_TEST( task->task_type==FD_SCHED_TT_POH_HASH && task->bank_idx==2UL );
++    fd_sched_block_replay_begin( sched, 2UL, before );
++    fd_sched_block_replay_end( sched, 2UL );
++    ticks = fd_sched_block_replay_ticks( sched, 2UL );
++    fd_log_sleep( 1000000L );
++    if( !i ) FD_TEST( fd_sched_block_replay_ticks( sched, 2UL )==ticks );
++    else     FD_TEST( fd_sched_block_replay_ticks( sched, 2UL )>ticks );
++
++    if( !i ) {
++      /* The next FEC is ready, but this worker prevents replay from
++         ingesting it.  This is an execution stall, not a network wait. */
++      fd_sched_replay_input_pending( sched, 2UL );
++      fd_sched_block_replay_begin( sched, 2UL, fd_tickcount() );
++      fd_sched_block_replay_end( sched, 2UL );
++      ticks = fd_sched_block_replay_ticks( sched, 2UL );
++      fd_log_sleep( 1000000L );
++      fd_sched_replay_input_pending( sched, 2UL );
++      FD_TEST( fd_sched_block_replay_ticks( sched, 2UL )>ticks );
++      fd_sched_replay_input_pending( sched, 1UL ); /* Other-bank input cannot expose this worker. */
++      ticks = fd_sched_block_replay_ticks( sched, 2UL );
++      fd_log_sleep( 1000000L );
++      FD_TEST( fd_sched_block_replay_ticks( sched, 2UL )==ticks );
++      fd_sched_replay_input_pending( sched, ULONG_MAX );
++    }
++
++    /* Handlers overlapping the drain must not reset or double-count it. */
++    before = fd_tickcount();
++    ticks = fd_sched_block_replay_ticks( sched, 2UL );
++    fd_sched_block_replay_begin( sched, 2UL, fd_tickcount() );
++    fd_sched_block_replay_end( sched, 2UL );
++    ulong after = fd_sched_block_replay_ticks( sched, 2UL );
++    FD_TEST( after>=ticks && after-ticks<=(ulong)(fd_tickcount()-before) );
++    fd_sched_block_replay_begin( sched, 2UL, fd_tickcount() );
++    fd_execrp_poh_hash_done_msg_t msg[ 1 ];
++    msg->cnt = task->poh_hash->cnt;
++    for( ulong j=0UL; j<msg->cnt; j++ ) repeat_hash( msg->hash+j, task->poh_hash->hash+j, task->poh_hash->hashcnt );
++    FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_POH_HASH, ULONG_MAX, task->poh_hash->exec_idx, msg ) );
++    fd_sched_block_replay_end( sched, 2UL );
++    if( i ) break;
++
++    FD_TEST( fd_sched_is_drained( sched ) );
++    ticks = fd_sched_block_replay_ticks( sched, 2UL );
++    fd_log_sleep( 1000000L );
++    FD_TEST( fd_sched_block_replay_ticks( sched, 2UL )==ticks );
++    store->data_sz = sizeof(fd_microblock_hdr_t);
++    store->shred_sz[ 0 ] = (ushort)store->data_sz;
++    fec->data = encoded+sizeof(ulong)+sizeof(fd_microblock_hdr_t);
++    fec->is_first_in_block = 0U;
++    fec->is_last_in_batch = fec->is_last_in_block = 1U;
++    FD_TEST( fd_sched_fec_ingest( sched, fec ) );
++  }
++
++  FD_TEST( fd_sched_task_next_ready( sched, task ) );
++  FD_TEST( task->task_type==FD_SCHED_TT_BLOCK_END );
++  fd_sched_block_replay_begin( sched, 2UL, fd_tickcount() );
++  FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_BLOCK_END, ULONG_MAX, ULONG_MAX, NULL ) );
++  fd_sched_block_replay_end( sched, 2UL );
++  ticks = fd_sched_block_replay_ticks( sched, 2UL );
++  fd_log_sleep( 1000000L );
++  FD_TEST( fd_sched_block_replay_ticks( sched, 2UL )==ticks );
++  FD_TEST( fd_sched_is_drained( sched ) );
++  fd_sched_delete( fd_sched_leave( sched ) ); free( mem );
+ }
+ 
+ static void
+@@ -1514,6 +1629,7 @@
+   fd_boot( &argc, &argv );
+ 
+   test_sched_footprint();
++  run_replay_timing_case();
+   run_lane_policy_case();
+   run_bad_tick_cases();
+   run_ag_structure_cases();
+--- a/src/discof/replay/test_replay_tile.c
++++ b/src/discof/replay/test_replay_tile.c
+@@ -161,6 +161,10 @@
+ #define fd_sched_task_done         mock_sched_task_done_fn
+ #define fd_sched_get_txn           mock_sched_get_txn_fn
+ #define fd_sched_get_txn_info      mock_sched_get_txn_info_fn
++#define fd_sched_block_replay_begin(s,b,t) do { if( (s) ) (fd_sched_block_replay_begin)(s,b,t); } while(0)
++#define fd_sched_block_replay_end(s,b)     do { if( (s) ) (fd_sched_block_replay_end)(s,b); } while(0)
++#define fd_sched_block_replay_ticks(s,b)   ( (s) ? (fd_sched_block_replay_ticks)(s,b) : 0UL )
++#define fd_sched_replay_input_pending(s,b)  do { if( (s) ) (fd_sched_replay_input_pending)(s,b); } while(0)
+ 
+ /* ---- Mock leader setup dependencies ---- */
+ 

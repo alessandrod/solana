@@ -1,6 +1,6 @@
 //! SBF virtual machine provisioning and execution.
 
-#[cfg(feature = "svm-internal")]
+#[cfg(any(feature = "svm-internal", feature = "dev-context-only-utils"))]
 use qualifier_attr::qualifiers;
 use {
     crate::{
@@ -52,12 +52,12 @@ pub fn calculate_heap_cost(heap_size: u32, heap_cost: u64) -> u64 {
 ///
 /// Refer to [`configure_program_regions`].
 #[cfg_attr(feature = "svm-internal", qualifiers(pub))]
-pub unsafe fn create_vm<'a, 'b>(
-    program: &'a Executable<InvokeContext<'b, 'b>>,
-    invoke_context: &'a mut InvokeContext<'b, 'b>,
+pub unsafe fn create_vm<'a, 'b, 'ix>(
+    program: &'a Executable<InvokeContext<'b, 'ix>>,
+    invoke_context: &'a mut InvokeContext<'b, 'ix>,
     stack: *mut [u8],
     heap: *mut [u8],
-) -> Result<EbpfVm<'a, InvokeContext<'b, 'b>>, Box<dyn std::error::Error>> {
+) -> Result<EbpfVm<'a, InvokeContext<'b, 'ix>>, Box<dyn std::error::Error>> {
     let stack_size = stack.len();
     unsafe {
         // SAFETY: invariants delegated to the caller.
@@ -140,11 +140,12 @@ macro_rules! create_vm {
 ///
 /// The [`MemoryRegion`]s must satisfy the safety preconditions for
 /// [`MemoryMapping::new_uninitialized`].
-unsafe fn set_memory_context<'b>(
+#[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
+unsafe fn set_memory_context<'b, 'ix>(
     additional_initialized_regions: Vec<MemoryRegion>,
     accounts_metadata: Vec<SerializedAccountMetadata>,
-    invoke_context: &mut InvokeContext<'b, 'b>,
-    executable: &Executable<InvokeContext<'b, 'b>>,
+    invoke_context: &mut InvokeContext<'b, 'ix>,
+    executable: &Executable<InvokeContext<'b, 'ix>>,
     virtual_address_space_adjustments: bool,
     account_data_direct_mapping: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
