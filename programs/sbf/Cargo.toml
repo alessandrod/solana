@@ -242,6 +242,10 @@ opt-level = 3
 [profile.dev.package.solana-ed25519]
 opt-level = 3
 
+# The unoptimized JIT emitter exceeds default thread stack sizes.
+[profile.dev.package.lean-svm-jit]
+opt-level = 3
+
 [profile.full-dev]
 inherits = "dev"
 debug = "full"
@@ -260,6 +264,7 @@ strip = true
 workspace = true
 
 [patch.crates-io]
+solana-sbpf = { path = "../../vendor/solana-sbpf" }
 librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
 rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
 solana-address = { git = "https://github.com/anza-xyz/solana-sdk", rev = "3ebc2b4406aa82cc9e78bbc2e51fc1f493286295" }
@@ -275,3 +280,6 @@ solana-nullable = { version = "=1.3.0" }
 solana-program-error = { version = "=3.0.1" }
 solana-sanitize = { version = "=3.0.1" }
 solana-sha256-hasher = { version = "=3.1.0" }
+
+[patch."https://github.com/aeyakovenko/lean-svm-jit"]
+lean-svm-jit = { path = "../../vendor/lean-svm-jit" }

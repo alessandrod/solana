@@ -1,5 +1,7 @@
 #[cfg(feature = "metrics")]
 use crate::program_cache::metrics::LoadProgramMetrics;
+#[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+use std::env;
 use {
     crate::{
         invoke_context::{BuiltinFunctionRegisterer, InvokeContext},
@@ -177,7 +179,11 @@ impl ProgramCacheEntry {
         #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
         {
             let jit_compile_time = solana_svm_measure::measure::Measure::start("jit_compile_time");
-            executable.jit_compile()?;
+            if env::var_os("SBPF_JIT_BACKEND").is_none() {
+                executable.jit_compile_lean_lazy()?;
+            } else {
+                executable.jit_compile()?;
+            }
             let jit_compile_time = jit_compile_time.end_as_us();
             entry_stats.jit_compiled(jit_compile_time);
             #[cfg(feature = "metrics")]
@@ -390,6 +396,43 @@ mod tests {
         crate::program_cache::metrics::ProgramStatistics,
         std::sync::atomic::{AtomicU64, Ordering},
     };
+
+    #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+    #[test]
+    fn test_load_jit_backend() {
+        #[cfg(feature = "metrics")]
+        use crate::program_cache::metrics::LoadProgramMetrics;
+        use {
+            super::{ProgramCacheEntry, ProgramCacheEntryType},
+            crate::program_cache::env::ProgramRuntimeEnvironment,
+            solana_sbpf::{
+                lean_jit::{JitBackend, active_backend},
+                program::BuiltinProgram,
+                vm::Config,
+            },
+            solana_sdk_ids::bpf_loader,
+            std::env,
+        };
+
+        let environment =
+            ProgramRuntimeEnvironment::from(BuiltinProgram::new_loader(Config::default()));
+        let entry = ProgramCacheEntry::load(
+            &bpf_loader::id(),
+            environment,
+            0,
+            include_bytes!("../../../programs/bpf_loader/test_elfs/out/sbpfv3_return_ok.so"),
+            #[cfg(feature = "metrics")]
+            &mut LoadProgramMetrics::default(),
+        )
+        .unwrap();
+        let ProgramCacheEntryType::Loaded(executable) = entry.program else {
+            panic!("program should be loaded");
+        };
+        let compiled = executable.get_compiled_program().unwrap();
+        let lazy =
+            env::var_os("SBPF_JIT_BACKEND").is_none() || active_backend() == JitBackend::LeanLazy;
+        assert_eq!(compiled.machine_code_length() == 0, lazy);
+    }
 
     #[test]
     fn test_retention_score_decay_horizon() {

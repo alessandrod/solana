@@ -1,8 +1,14 @@
 # Capture and verify a real SVM transaction
 
 `replay_transaction` verifies a downloaded transaction against an independent
-RPC simulation. It uses the Agave SVM and the sibling `sbpf` checkout selected
-by the development workspace's Cargo patch.
+RPC simulation. It uses the Agave SVM and the pinned `aeyakovenko/sbpf` fork
+selected by the development workspace's Cargo patch.
+
+The lazy lean JIT is enabled by default. Set `SBPF_JIT_BACKEND=agave` for the
+stock compiler or `SBPF_JIT_BACKEND=lean` for eager compilation. Set the
+override before starting the process and run each comparison separately.
+`--measure-jit PROGRAM` counts the selected program's VM execution, including
+JIT dispatch, instruction-meter settlement, and nested calls.
 
 Capture a successful legacy or v0 transaction that actually invokes pAMM:
 
@@ -93,10 +99,15 @@ under each trial's `jit` directory. The runner also writes a perf map for those
 code ranges. For a standalone run, use `--jit-output DIRECTORY` directly.
 The export includes `.pc.bin` (little-endian u32 native offsets indexed by
 guest instruction slot), `.sbpf.bin` (loaded guest text), and the JIT base
-address and sBPF version in `programs.json`. These files map sampled native
-addresses back to guest instructions. Mask the offset's high bit and exclude
-entries pointing before the first guest instruction, such as LDDW continuation
-slots that point to a shared exception stub.
+address and sBPF version in `programs.json`. The lean backends do not expose
+guest-to-native offsets, so their `.pc.bin` files are empty. With
+`SBPF_JIT_BACKEND=agave`, these files map sampled native addresses back to guest
+instructions. Mask the offset's high bit and exclude entries pointing before
+the first guest instruction, such as LDDW continuation slots that point to a
+shared exception stub.
+Lazy native code is generated during execution and is not exported by this
+runner. Use `SBPF_JIT_BACKEND=lean` or `SBPF_JIT_BACKEND=agave` for native code
+exports.
 Compilation and these exports happen before verification and timing. Program
 padding remains randomized, so compare sizes across trials. Use `--binary`
 with preserved executables when alternating between build configurations.

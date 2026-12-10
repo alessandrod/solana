@@ -165,7 +165,6 @@ impl<'a> PreparedTransaction<'a> {
         let environment = EnvironmentConfig::new(
             blockhash,
             fee,
-            false,
             &DefaultCallback,
             &benchmark.features,
             &benchmark.environments,

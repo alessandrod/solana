@@ -13,7 +13,12 @@ use {
         vm::{MEMORY_POOL, set_memory_context},
     },
     solana_pubkey::Pubkey,
-    solana_sbpf::{ebpf, elf::Executable, error::ProgramResult, vm::ContextObject},
+    solana_sbpf::{
+        ebpf,
+        elf::Executable,
+        error::ProgramResult,
+        vm::{ContextObject, ExecutionMode},
+    },
     solana_svm_log_collector::ic_logger_msg,
     solana_svm_timings::ExecuteTimings,
     solana_svm_transaction::svm_message::SVMStaticMessage,
@@ -104,9 +109,6 @@ fn invoke<'a, 'ix>(
             &Executable<InvokeContext<'a, 'ix>>,
         >(executable)
     };
-    let compiled = executable
-        .get_compiled_program()
-        .expect("selected program is JIT compiled");
     let abi = context.abi();
     let features = context.get_feature_set();
     let virtual_addresses = features.virtual_address_space_adjustments;
@@ -156,18 +158,18 @@ fn invoke<'a, 'ix>(
             account_pointers_offset.expect("account pointers required by metadata feature") as u64;
         vm.registers[5] = account_count as u64;
     }
-    let initial_count = vm.prepare_execution(executable)?;
-    let registers = vm.registers;
+    let mut call_frames = MEMORY_POOL.with_borrow_mut(|pool| pool.get_call_frames());
 
     let start = counters.start();
-    compiled.invoke(executable.get_config(), &mut vm, registers);
+    let (consumed, result) =
+        vm.execute_program(executable, &mut ExecutionMode::Jit, &mut call_frames);
     counters.stop(start);
 
-    let (consumed, result) = vm.finish_execution(initial_count);
     drop(vm);
     MEMORY_POOL.with_borrow_mut(|pool| {
         pool.put_stack(stack);
         pool.put_heap(heap, heap_len);
+        pool.put_call_frames(call_frames);
     });
     let nested_calls = (trace_start..context.transaction_context.get_instruction_trace_length())
         .filter(|index| {

@@ -7,6 +7,7 @@ use {
         entry::ProgramCacheEntryType, tx_batch::ProgramCacheForTxBatch,
     },
     solana_pubkey::Pubkey,
+    solana_sbpf::ebpf::INSN_SIZE,
     solana_svm::conformance::{
         setup::sanitized_message_from_versioned_message,
         txn::{benchmark::TransactionBench, context::TxnContext, effects::TxnEffects},
@@ -91,7 +92,7 @@ fn save_jit_code(
             "jit_address": code.as_ptr().addr(),
             "jit_bytes": code.len(),
             "guest_address": guest_address,
-            "guest_instruction_slots": compiled.pc_section().len(),
+            "guest_instruction_slots": guest_code.len() / INSN_SIZE,
             "sbpf_version": format!("{:?}", executable.get_sbpf_version()),
         }));
     }
